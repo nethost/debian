@@ -10,15 +10,10 @@ import subprocess
 import sys
 import tempfile
 
-from attestations import validate_sbom, validate_slim_tools, validate_tini, verify_attestations
+from attestations import validate_sbom, validate_tini, verify_attestations
 from release_state import digest, read_release, recorded_digest, release_lock, state_directory, write_release
 from tini_image import build_image
 
-
-PUBLISH_TAGS = {"13", "13-slim"}
-SLIM_REPOSITORY = "docker.io/library/debian"
-# Docker Official Images, debian:trixie-20261123-slim (13.8).
-SLIM_UPSTREAM = "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 
 INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
@@ -69,7 +64,7 @@ def platform_manifests(image):
     return platforms
 
 
-def generate_reports(source, platforms, directory, *, slim=False):
+def generate_reports(source, platforms, directory):
     reports = {}
     for child, platform in platforms.items():
         image = f"{source}@{child}"
@@ -91,18 +86,16 @@ def generate_reports(source, platforms, directory, *, slim=False):
             document = json.loads(path.read_bytes())
             validate_sbom(kind, document)
             validate_tini(kind, document, platform)
-            if slim:
-                validate_slim_tools(kind, document)
         reports[child] = paths
     return reports
 
 
-def verify_image(repo, index, children, key, reports=None, *, require_tini=True, slim=False):
+def verify_image(repo, index, children, key, reports=None, *, require_tini=True):
     image = f"{repo}@{index}"
     subprocess.run(["cosign", "verify", "--key", key, image], check=True, stdout=subprocess.DEVNULL)
     for child, platform in children.items():
         verify_attestations(f"{repo}@{child}", key, reports[child] if reports is not None else None,
-                            require_tini=require_tini, platform=platform, slim=slim)
+                            require_tini=require_tini, platform=platform)
 
 
 def verify_upstream(original):
@@ -120,7 +113,7 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
     original = f"{source}@{index}"
     platforms = platform_manifests(original)
     with tempfile.TemporaryDirectory(prefix="debian-sbom-") as directory:
-        reports = generate_reports(source, platforms, Path(directory), slim=version == "13-slim")
+        reports = generate_reports(source, platforms, Path(directory))
 
         def stage(repo):
             image = f"{repo}@{index}"
@@ -142,7 +135,7 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
                         "cosign", "attest", *signing_args,
                         "--predicate", str(path), "--type", kind, f"{repo}@{child}",
                     ], check=True, env=env, pass_fds=(lock_fd,))
-            verify_image(repo, index, platforms, verify_key, reports, slim=version == "13-slim")
+            verify_image(repo, index, platforms, verify_key, reports)
 
         # Each registry gets a single writer for its signature/referrers. Join every
         # staged verification before publishing a version tag in any registry.
@@ -172,8 +165,7 @@ def verify(version, destinations, key, pin, directory):
         tag = f"{repo}:{version}"
         image = f"{repo}@{expected}"
         print(f"Verifying {tag} at {expected}", flush=True)
-        verify_image(repo, expected, platform_manifests(image), key, require_tini=version in PUBLISH_TAGS,
-                     slim=version == "13-slim")
+        verify_image(repo, expected, platform_manifests(image), key, require_tini=version == "13")
 
     with ThreadPoolExecutor(max_workers=min(4, len(destinations))) as workers:
         list(workers.map(check_repo, destinations))
@@ -208,13 +200,8 @@ def release(version, destinations, source, signing_key, verify_key, signing_env,
         # retry may select an older upstream; a fresh release must use current input.
         retry = pending or (record and expected == record["digest"] and record["source"] == source
                             and "upstream_digest" in record)
-        slim = version == "13-slim"
-        if slim:
-            upstream = record["upstream_digest"] if retry else SLIM_UPSTREAM
-            check_digest(f"{source}@{upstream}", upstream)
-        else:
-            upstream = record["upstream_digest"] if retry else resolve(f"{source}:latest")
-            verify_upstream(f"{source}@{upstream}")
+        upstream = record["upstream_digest"] if retry else resolve(f"{source}:latest")
+        verify_upstream(f"{source}@{upstream}")
         pin = record["digest"] if retry else expected
         images = directory / "images"
         images.mkdir(exist_ok=True)
@@ -223,7 +210,7 @@ def release(version, destinations, source, signing_key, verify_key, signing_env,
         else:
             with tempfile.TemporaryDirectory(prefix="build-", dir=images) as temporary:
                 layout = Path(temporary) / "image"
-                _, index = build_image(source, upstream, layout, slim=slim)
+                _, index = build_image(source, upstream, layout)
                 if pin is not None and index != pin:
                     raise ValueError(f"built index {index} does not match requested release {pin}")
                 destination = images / index[7:]
@@ -246,9 +233,9 @@ def main():
     action = parser.parse_args().action
     versions = list(dict.fromkeys(setting("VERSIONS").split()))
     destinations = list(dict.fromkeys(setting("DST_REGISTRIES").split()))
-    if action == "process" and not set(versions) <= PUBLISH_TAGS:
-        raise ValueError("only 13 and 13-slim may be published")
-    if not all(v in PUBLISH_TAGS or re.fullmatch(r"[1-9][0-9]*", v) for v in versions):
+    if action == "process" and set(versions) != {"13"}:
+        raise ValueError("only the Debian 13 version tag may be published")
+    if not all(re.fullmatch(r"[1-9][0-9]*", v) for v in versions):
         raise ValueError("VERSIONS must contain explicit Debian version numbers")
     expected = os.environ.get("EXPECTED_DIGEST", "").strip() or None
     if expected is not None:
@@ -266,8 +253,7 @@ def main():
             signing_env = os.environ.copy()
             if password is not None:
                 signing_env["COSIGN_PASSWORD"] = password
-            source = SLIM_REPOSITORY if version == "13-slim" else setting("SRC_PREFIX") + version
-            release(version, destinations, source, setting("COSIGN_KEY"),
+            release(version, destinations, setting("SRC_PREFIX") + version, setting("COSIGN_KEY"),
                     key, signing_env, expected, directory)
         else:
             verify(version, destinations, key, expected, directory)

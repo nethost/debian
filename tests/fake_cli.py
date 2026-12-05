@@ -68,18 +68,14 @@ def save_manifest(registry, repo, index):
         }))
 
 
-def build_image(source, upstream_index, directory, *, slim=False):
+def build_image(source, upstream_index, directory):
     """Test double for OCI assembly, which has its own byte-level regression tests."""
     if os.environ.get("FORBID_FIXTURE_BUILD"):
         raise AssertionError("retry rebuilt the saved release")
     directory.mkdir()
     image = "ocidir://" + str(directory)
-    index = digest(("debian-slim tini " if slim else "tini ") + upstream_index)
-    registry = Path(os.environ["FAKE_REGISTRY_DIR"])
-    save_manifest(registry, image, index)
-    if slim:
-        for child in platform_digests(index).values():
-            state_path(registry, "slim", child).touch()
+    index = digest("tini " + upstream_index)
+    save_manifest(Path(os.environ["FAKE_REGISTRY_DIR"]), image, index)
     return image, index
 
 
@@ -235,13 +231,6 @@ def run():
                     fmt.split("@", 1)[0]
                 ]
                 report = sbom(kind, repo, scanned_digest, architecture)
-                if state_path(registry, "slim", scanned_digest).exists():
-                    for name in ("bash", "apt", "dpkg"):
-                        if kind == "spdxjson":
-                            report["packages"].append({"SPDXID": "SPDXRef-" + name, "name": name,
-                                                       "downloadLocation": "NOASSERTION"})
-                        else:
-                            report["components"].append({"name": name, "type": "library"})
                 if os.environ.get("FAKE_OMIT_TINI") == kind:
                     field = "packages" if kind == "spdxjson" else "components"
                     report[field] = [item for item in report[field] if item["name"] != "tini"]
