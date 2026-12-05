@@ -1,4 +1,4 @@
-"""Publish Debian 13 with an opt-in Tini and verify the platform SBOMs."""
+"""Publish Debian 13 with Tini as the default entrypoint and verify the platform SBOMs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor

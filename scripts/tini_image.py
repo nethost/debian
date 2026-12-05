@@ -160,6 +160,7 @@ def build_image(source, upstream_index, directory):
         compressed, diff_id = tini_layer(download_package(arch), arch)
         manifest["layers"].append(write_blob(blobs, compressed, {"mediaType": OCI + "layer.v1.tar+gzip"}))
         config["rootfs"]["diff_ids"].append(diff_id)
+        config["config"] = {**(config.get("config") or {}), "Entrypoint": ["/usr/bin/tini", "--"]}
         if "history" in config:
             config["history"].append({"created_by": f"Install Debian tini {PACKAGE_VERSION} (static)"})
         manifest["config"] = write_blob(blobs, json_bytes(config), manifest["config"])

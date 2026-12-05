@@ -25,9 +25,9 @@ def sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def tar_xz(files):
+def tar_bytes(files, mode="w:xz"):
     target = io.BytesIO()
-    with tarfile.open(fileobj=target, mode="w:xz") as archive:
+    with tarfile.open(fileobj=target, mode=mode) as archive:
         for name, content in files.items():
             member = tarfile.TarInfo("./" + name)
             member.size = len(content)
@@ -39,9 +39,11 @@ def package(arch):
     control = f"Package: tini\nVersion: {tini.PACKAGE_VERSION}\nArchitecture: {arch}\n".encode()
     parts = {
         "debian-binary": b"2.0\n",
-        "data.tar.xz": tar_xz({"usr/bin/tini-static": b"static:" + arch.encode(),
-                                "usr/bin/tini": b"dynamic", "usr/share/doc/tini/copyright": b"license"}),
-        "control.tar.xz": tar_xz({"control": control}),
+        "data.tar.xz": tar_bytes({
+            "usr/bin/tini-static": b"static:" + arch.encode(), "usr/bin/tini": b"dynamic",
+            "usr/share/doc/tini/copyright": b"license",
+        }),
+        "control.tar.xz": tar_bytes({"control": control}),
     }
     payload = bytearray(b"!<arch>\n")
     for name, data in parts.items():
@@ -69,16 +71,18 @@ class TiniImageTest(unittest.TestCase):
         (self.blobs / key[7:]).write_bytes(data)
         return {"digest": key, "size": len(data), "mediaType": media_type}
 
-    def write_index(self, platforms):
+    def write_index(self, platforms, runtime=None):
         descriptors = []
-        base_layer = self.put(tini.OCI + "layer.v1.tar", b"test layer")
+        base_layer = self.put(tini.OCI + "layer.v1.tar", tar_bytes({
+            "etc/timezone": b"Etc/UTC\n", "etc/localtime": b"TZif fixture",
+        }, mode="w"))
         for arch, variant, _ in platforms:
             platform = {"os": "linux", "architecture": arch}
             if variant:
                 platform["variant"] = variant
             config = {
                 **platform, "created": "1970-01-01T00:00:00Z",
-                "config": {"Entrypoint": ["/app"], "Cmd": ["arg"], "User": "65532:65532"},
+                "config": runtime if runtime is not None else {"Env": ["PATH=/usr/bin"], "User": "0"},
                 "rootfs": {"type": "layers", "diff_ids": [base_layer["digest"]]},
                 "history": [{"created_by": "base"}],
             }
@@ -113,7 +117,10 @@ class TiniImageTest(unittest.TestCase):
         return data
 
     def test_build_preserves_each_platform_and_adds_only_the_static_payload(self):
-        upstream = self.write_index(PLATFORMS)
+        upstream = self.write_index(PLATFORMS, {
+            "Entrypoint": ["/previous-init"], "Cmd": ["/app", "--flag", "arg with space"],
+            "Env": ["PATH=/usr/bin", "TZ=Pacific/Auckland"], "User": "65532:65532",
+        })
         out = self.root / "out"
         ref, key = self.build(out, upstream["digest"])
         self.assertEqual(ref, "ocidir://" + str(out.resolve()))
@@ -132,6 +139,7 @@ class TiniImageTest(unittest.TestCase):
             expected_manifest["layers"].append(after["layers"][-1])
             expected_manifest["config"] = after["config"]
             self.assertEqual(after, expected_manifest)
+            self.assertEqual(self.read(out, after["layers"][0]), self.read(self.base, before["layers"][0]))
 
             layer = gzip.decompress(self.read(out, after["layers"][-1]))
             with tarfile.open(fileobj=io.BytesIO(layer)) as archive:
@@ -149,7 +157,23 @@ class TiniImageTest(unittest.TestCase):
             old_cfg = json.loads(self.read(self.base, before["config"]))
             self.assertEqual(cfg["rootfs"]["diff_ids"].pop(), sha(layer))
             self.assertIn(tini.PACKAGE_VERSION, cfg["history"].pop()["created_by"])
+            old_cfg["config"]["Entrypoint"] = ["/usr/bin/tini", "--"]
             self.assertEqual(cfg, old_cfg)
+
+    def test_upstream_without_entrypoint_cmd_or_tz_gets_only_the_tini_entrypoint(self):
+        runtime = {"Env": ["PATH=/usr/bin", "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"],
+                   "User": "0", "WorkingDir": "/"}
+        upstream = self.write_index(PLATFORMS, runtime)
+        out = self.root / "out"
+        self.build(out, upstream["digest"])
+        result, = json.loads((out / "index.json").read_bytes())["manifests"]
+        index = json.loads(self.read(out, result))
+        self.assertEqual(len(index["manifests"]), len(PLATFORMS))
+        for descriptor in index["manifests"]:
+            with self.subTest(platform=descriptor["platform"]):
+                manifest = json.loads(self.read(out, descriptor))
+                config = json.loads(self.read(out, manifest["config"]))["config"]
+                self.assertEqual(config, {**runtime, "Entrypoint": ["/usr/bin/tini", "--"]})
 
     def test_rejects_incomplete_platforms_and_mislabeled_packages(self):
         partial = self.write_index(PLATFORMS[:1])

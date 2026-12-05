@@ -2,7 +2,7 @@
 
 ## Overview
 
-**`nethost/debian:13`** adds Debian’s precompiled static Tini at `/usr/bin/tini` to Google’s Distroless `base-nossl-debian13`. The runtime includes glibc, root CA certificates, and time zone data. It inherits the upstream time zone and process configuration. It excludes libssl, shells, package managers, and debugging tools.
+**`nethost/debian:13`** adds Debian’s precompiled static Tini at `/usr/bin/tini` to Google’s Distroless `base-nossl-debian13`. The runtime includes glibc, root CA certificates, and time zone data. Tini runs as PID 1 by default and the image inherits the upstream time zone. It excludes libssl, shells, package managers, and debugging tools.
 
 It can run statically linked applications and binaries that depend on the included glibc. The published base runs as root by default.
 
@@ -29,13 +29,13 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /app/myapp .
 
 # Stage 2: Minimal runtime
-FROM nethost/debian:13@sha256:d3b9752afb470d024790850e78da01ee5c376cd7f01442c2774a4d4198b9c926
+FROM nethost/debian:13@sha256:acaaabe145cc668d2224fc18a477b9fad4998e752d9870f5cf08c428ebeaf480
 COPY --from=builder /app/myapp /myapp
 USER 65532:65532
 CMD ["/myapp"]
 ```
 
-To run Tini as PID 1, add `ENTRYPOINT ["/usr/bin/tini", "--"]` before the application's `CMD`. Without this line, the application starts directly. To check the installed binary, run `docker run --rm --entrypoint /usr/bin/tini nethost/debian:13 --version`.
+The base image sets `ENTRYPOINT ["/usr/bin/tini", "--"]`. Set an exec-form `CMD` in the application image, as shown above. Tini starts that command, forwards signals to it and reaps orphaned children. Supply a command when running the base image directly. An application image that declares its own `ENTRYPOINT` overrides the inherited Tini entrypoint.
 
 - All application logs should be written to stdout/stderr for collection by your container platform.
 
