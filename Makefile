@@ -11,10 +11,17 @@ VERIFY_KEY = keys/debian-13.pub
 PYTHON ?= python3
 
 export VERSIONS SRC_PREFIX DST_REGISTRIES COSIGN_KEY VERIFY_KEY
+export RELEASE_STATE_DIR EXPECTED_DIGEST
 
-.PHONY: all process verify test
+.DEFAULT_GOAL := help
+.PHONY: all help process verify test
 
-all: process
+all: help
+
+help:
+	@echo "make test      Run offline regression tests"
+	@echo "make verify    Verify release tags, signatures and SBOMs"
+	@echo "make process   Publish Debian 13 or resume a pending release"
 
 process verify:
 	@$(PYTHON) -B scripts/images.py $@

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 
 def digest(value):
@@ -21,37 +22,80 @@ PREDICATE_TYPES = {
 }
 
 
-def predicate_path(sandbox, image, kind):
-    key = hashlib.sha256(f"{image} {kind}".encode()).hexdigest()
-    return sandbox / key
+NEXT_INDEX = digest("next image index")
+SOURCE = "upstream.invalid/distroless/base-nossl-debian"
+IMAGE_TYPE = "application/vnd.oci.image.manifest.v1+json"
 
 
-def sbom(kind, package="libc6"):
+def platform_digests(index):
+    if index == INDEX:
+        return PLATFORMS
+    return {arch: digest(f"{index} {arch}") for arch in PLATFORMS}
+
+
+def state_path(registry, kind, *names):
+    key = hashlib.sha256(" ".join(names).encode()).hexdigest()
+    return registry / f"{kind}-{key}"
+
+
+def tag_path(registry, tag):
+    return state_path(registry, "tag", tag)
+
+
+def predicate_path(registry, image, kind, key="debian-13"):
+    return state_path(registry, "attestations", image, kind, key)
+
+
+def save_manifest(registry, repo, index):
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {"mediaType": IMAGE_TYPE, "digest": child, "size": 1000,
+             "platform": {"os": "linux", "architecture": arch}}
+            for arch, child in platform_digests(index).items()
+        ],
+    }
+    state_path(registry, "manifest", f"{repo}@{index}").write_text(json.dumps(manifest))
+    for child in platform_digests(index).values():
+        state_path(registry, "manifest", f"{repo}@{child}").write_text(json.dumps({
+            "schemaVersion": 2, "mediaType": IMAGE_TYPE,
+        }))
+
+
+def sbom(kind, repo, child, arch):
+    package = f"libc6:{arch}"
     if kind == "spdxjson":
-        return {"spdxVersion": "SPDX-2.3", "packages": [{"name": package}]}
+        return {
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "dataLicense": "CC0-1.0",
+            "name": repo, "documentNamespace": f"https://example.invalid/sbom/{child}",
+            "creationInfo": {"creators": ["Tool: syft"], "created": "2026-01-01T00:00:00Z"},
+            "packages": [
+                {"SPDXID": "SPDXRef-libc6", "name": package, "downloadLocation": "NOASSERTION"},
+                {"SPDXID": "SPDXRef-Image", "name": repo, "versionInfo": child,
+                 "downloadLocation": "NOASSERTION", "primaryPackagePurpose": "CONTAINER"},
+            ],
+            "relationships": [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
+                               "relatedSpdxElement": "SPDXRef-Image"}],
+        }
     if kind == "cyclonedx":
         return {
-            "bomFormat": "CycloneDX",
-            "specVersion": "1.6",
+            "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "metadata": {"component": {"type": "container", "name": repo, "version": child}},
             "components": [{"type": "library", "name": package}],
         }
     raise ValueError(f"unknown SBOM format: {kind}")
 
 
-def manifest():
-    return {
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.index.v1+json",
-        "manifests": [
-            {
-                "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "digest": child,
-                "size": 1000,
-                "platform": {"os": "linux", "architecture": arch},
-            }
-            for arch, child in PLATFORMS.items()
-        ],
-    }
+def seed_release(registry, repo, index=INDEX):
+    """Pre-existing signed release for standalone verification tests."""
+    save_manifest(registry, repo, index)
+    state_path(registry, "signature", f"{repo}@{index}", "debian-13").touch()
+    for arch, child in platform_digests(index).items():
+        for kind in PREDICATE_TYPES:
+            path = predicate_path(registry, f"{repo}@{child}", kind)
+            path.write_text(json.dumps(sbom(kind, SOURCE + "13", child, arch)) + "\n")
+    tag_path(registry, repo + ":13").write_text(index)
 
 
 def envelope(kind, image, predicate, defect):
@@ -82,11 +126,16 @@ def run():
     tool = Path(sys.argv[0]).name
     args = sys.argv[1:]
     sandbox = Path(os.environ["FAKE_CLI_DIR"])
+    registry = Path(os.environ["FAKE_REGISTRY_DIR"])
     with (sandbox / "calls.jsonl").open("a") as log:
         entry = {
             "tool": tool,
             "args": args,
             "password_inherited": os.environ.get("COSIGN_PASSWORD") == "test-passphrase",
+            "password_in_make_flags": any(
+                "test-passphrase" in os.environ.get(flag, "")
+                for flag in ("MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "GNUMAKEFLAGS")
+            ),
             "docker_media_types": os.environ.get("COSIGN_DOCKER_MEDIA_TYPES"),
         }
         print(json.dumps(entry), file=log)
@@ -96,38 +145,66 @@ def run():
         if matches_image and os.environ.get("FAKE_FAILURE") == operation:
             sys.exit(f"simulated {operation} failure")
 
+    def pause_if(operation):
+        resume = sandbox / "resume"
+        if operation != os.environ.get("FAKE_PAUSE_ACTION") or resume.exists():
+            return
+        (sandbox / "publisher-pid").write_text(str(os.getppid()))
+        (sandbox / "writer-ready").touch()
+        deadline = time.monotonic() + 20
+        while not resume.exists():
+            if time.monotonic() > deadline:
+                sys.exit(f"timed out waiting for the test to resume {operation}")
+            time.sleep(0.02)
+
     def option(flag):
         return args[args.index(flag) + 1]
 
     image = args[-1]
     if tool == "regctl":
         if args[:2] == ["image", "digest"]:
-            if "@" in image and os.environ.get("FAKE_WRONG_COPY") == "1":
-                print(digest("unexpected payload"))
-            elif image == os.environ.get("FAKE_MOVING_TAG"):
-                marker = sandbox / "moving-tag-read"
-                print(digest("new image") if marker.exists() else INDEX)
-                marker.touch()
+            if "@" in image:
+                if not state_path(registry, "manifest", image).exists():
+                    sys.exit(f"image not found: {image}")
+                result = image.rsplit("@", 1)[1]
+                if os.environ.get("FAKE_WRONG_COPY") == "1" and not image.startswith(SOURCE):
+                    result = digest("unexpected payload")
             else:
-                print(image.rsplit("@", 1)[1] if "@" in image else INDEX)
+                result = tag_path(registry, image).read_text()
+                if image == os.environ.get("FAKE_MOVING_TAG"):
+                    tag_path(registry, image).write_text(NEXT_INDEX)
+            print(result)
         elif args[:2] == ["manifest", "get"]:
-            print(json.dumps(manifest()))
+            print(state_path(registry, "manifest", image).read_text())
         elif args[:2] == ["image", "copy"]:
             fail_if("copy")
+            src, dest = args[-2:]
+            index = src.rsplit("@", 1)[1]
+            if not state_path(registry, "manifest", src).exists():
+                sys.exit(f"copy source missing: {src}")
+            if "@" in dest:
+                repo, destination_digest = dest.rsplit("@", 1)
+                assert destination_digest == index
+                save_manifest(registry, repo, index)
+            else:
+                fail_if("promote")
+                pause_if("promote")
+                tag_path(registry, dest).write_text(index)
         else:
             raise ValueError(args)
     elif tool == "syft":
         fail_if("scan")
         image = next(arg for arg in args if arg.startswith("registry:"))
-        scanned_digest = image.rsplit("@", 1)[1]
-        architecture = next(arch for arch, child in PLATFORMS.items() if child == scanned_digest)
+        repo, scanned_digest = image[len("registry:"):].rsplit("@", 1)
+        architecture = option("--platform").split("/")[1]
+        assert state_path(registry, "manifest", f"{repo}@{scanned_digest}").exists()
         for i, arg in enumerate(args):
             if arg in ("-o", "--output"):
                 fmt, output = args[i + 1].split("=", 1)
                 kind = {"spdx-json": "spdxjson", "cyclonedx-json": "cyclonedx"}[
                     fmt.split("@", 1)[0]
                 ]
-                Path(output).write_text(json.dumps(sbom(kind, f"libc6:{architecture}")))
+                Path(output).write_text(json.dumps(sbom(kind, repo, scanned_digest, architecture)))
     elif tool == "cosign":
         if args[0] == "verify":
             if "--certificate-identity" in args:
@@ -137,19 +214,28 @@ def run():
                 fail_if("verify-source")
             else:
                 fail_if("verify-signature")
+                if not state_path(registry, "signature", image, Path(option("--key")).stem).exists():
+                    sys.exit(f"signature missing: {image}")
         elif args[0] == "sign":
             fail_if("sign")
+            pause_if("sign")
+            assert state_path(registry, "manifest", image).exists()
+            state_path(registry, "signature", image, Path(option("--key")).stem).touch()
         elif args[0] in ("attest", "verify-attestation"):
             kind = option("--type")
-            saved = predicate_path(sandbox, image, kind)
+            saved = predicate_path(registry, image, kind, Path(option("--key")).stem)
             if args[0] == "attest":
-                saved.write_bytes(Path(option("--predicate")).read_bytes())
+                pause_if("attest")
+                assert state_path(registry, "manifest", image).exists()
+                if kind != os.environ.get("FAKE_DROP_ATTESTATION"):
+                    with saved.open("a") as stream:
+                        print(json.dumps(json.loads(Path(option("--predicate")).read_text())), file=stream)
             else:
                 fail_if(f"verify-{kind}")
-                body = json.loads(saved.read_text()) if saved.exists() else sbom(kind)
                 defect = os.environ.get("FAKE_BAD_PAYLOAD", "").split(":", 1)
                 issue = defect[1] if len(defect) == 2 and defect[0] == kind else ""
-                print(json.dumps(envelope(kind, image, body, issue)))
+                for record in saved.read_text().splitlines():
+                    print(json.dumps(envelope(kind, image, json.loads(record), issue)))
         else:
             raise ValueError(args)
     else:

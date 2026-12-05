@@ -38,3 +38,4 @@ docker-lnmp/services/mysql/data
 
 # Mac files
 .DS_Store
+.venv/

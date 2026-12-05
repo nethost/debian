@@ -1,38 +1,56 @@
 """Validate the platform SBOMs produced by Syft and verified by Cosign."""
 
 import base64
+from functools import lru_cache
 import json
+from pathlib import Path
 import re
 import subprocess
+
+import fastjsonschema
 
 
 PREDICATE_TYPES = {
     "spdxjson": "https://spdx.dev/Document",
     "cyclonedx": "https://cyclonedx.org/bom",
 }
+SCHEMAS = Path(__file__).with_name("schemas")
+REPORT_FORMATS = {
+    "spdxjson": ("spdx-2.3.schema.json", "spdxVersion", "SPDX-2.3", "packages"),
+    "cyclonedx": ("bom-1.6.schema.json", "specVersion", "1.6", "components"),
+}
+CYCLONEDX_REFS = {
+    "http://cyclonedx.org/schema/spdx.schema.json": "spdx.schema.json",
+    "http://cyclonedx.org/schema/jsf-0.82.schema.json": "jsf-0.82.schema.json",
+}
+
+
+def _local_reference(uri):
+    if uri not in CYCLONEDX_REFS:
+        raise ValueError(f"unknown schema reference: {uri}")
+    return json.loads((SCHEMAS / CYCLONEDX_REFS[uri]).read_bytes())
+
+
+@lru_cache(maxsize=2)
+def _validator(filename):
+    schema = json.loads((SCHEMAS / filename).read_bytes())
+    return fastjsonschema.compile(
+        schema, handlers={"http": _local_reference, "https": _local_reference}, use_default=False,
+    )
 
 
 def validate_sbom(kind, document):
+    if kind not in REPORT_FORMATS:
+        raise ValueError(f"unsupported SBOM type: {kind}")
     if not isinstance(document, dict):
         raise ValueError(f"{kind} SBOM must be a JSON object")
-
-    if kind == "spdxjson":
-        version = document.get("spdxVersion")
-        if not isinstance(version, str) or not re.fullmatch(r"SPDX-2\.\d+", version):
-            raise ValueError("expected an SPDX 2.x document")
-        collection = "packages"
-    elif kind == "cyclonedx":
-        version = document.get("specVersion")
-        if (
-            document.get("bomFormat") != "CycloneDX"
-            or not isinstance(version, str)
-            or not re.fullmatch(r"1\.\d+", version)
-        ):
-            raise ValueError("expected a CycloneDX 1.x document")
-        collection = "components"
-    else:
-        raise ValueError(f"unsupported SBOM type: {kind}")
-
+    filename, version_field, version, collection = REPORT_FORMATS[kind]
+    if document.get(version_field) != version:
+        raise ValueError(f"{kind} SBOM must declare {version_field} {version}")
+    try:
+        _validator(filename)(document)
+    except fastjsonschema.JsonSchemaValueException as exc:
+        raise ValueError(f"invalid {kind} SBOM: {exc.message}") from exc
     packages = document.get(collection)
     if not isinstance(packages, list) or not packages:
         raise ValueError(f"{kind} SBOM needs a nonempty {collection} list")
@@ -66,14 +84,30 @@ def _check_envelope(envelope, kind, digest):
     ):
         raise ValueError("attestation subject does not match the platform digest")
     validate_sbom(kind, statement.get("predicate"))
+    return statement["predicate"]
 
 
-def verify_attestations(image, key):
+def _same_json(left, right):
+    # JSON numbers compare by value, but Python also equates True with 1.
+    if isinstance(left, dict):
+        return (isinstance(right, dict) and left.keys() == right.keys()
+                and all(_same_json(value, right[key]) for key, value in left.items()))
+    if isinstance(left, list):
+        return (isinstance(right, list) and len(left) == len(right)
+                and all(_same_json(a, b) for a, b in zip(left, right)))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def verify_attestations(image, key, expected_reports=None):
     repository, separator, digest = image.rpartition("@sha256:")
     if not repository or not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError(f"expected a platform image by sha256 digest: {image}")
 
     for kind in PREDICATE_TYPES:
+        if expected_reports is not None:
+            if kind not in expected_reports:
+                raise ValueError(f"{image}: missing expected {kind} report")
+            expected = json.loads(expected_reports[kind].read_bytes())
         output = subprocess.run(
             ["cosign", "verify-attestation", "--key", key, "--type", kind, image],
             stdout=subprocess.PIPE, text=True, check=True,
@@ -89,7 +123,9 @@ def verify_attestations(image, key):
                 continue
             envelope, offset = decoder.raw_decode(output, offset)
             try:
-                _check_envelope(envelope, kind, digest)
+                predicate = _check_envelope(envelope, kind, digest)
+                if expected_reports is not None and not _same_json(predicate, expected):
+                    raise ValueError("signed predicate differs from this run's report")
             except ValueError as exc:
                 failure = str(exc)
             else:

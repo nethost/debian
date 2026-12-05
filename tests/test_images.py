@@ -1,16 +1,19 @@
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
-from fake_cli import INDEX, PLATFORMS, predicate_path
+from fake_cli import INDEX, NEXT_INDEX, PLATFORMS, SOURCE, predicate_path, save_manifest, seed_release, tag_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "upstream.invalid/distroless/base-nossl-debian"
 MIRRORS = ["one.invalid/nethost/debian", "two.invalid/nethost/debian"]
 
 
@@ -37,29 +40,42 @@ class ImageWorkflowTest(unittest.TestCase):
             key.write_text("test fixture")
         self.trace = self.sandbox / "trace"
         self.trace.mkdir()
+        self.registry = self.sandbox / "registry"
+        self.registry.mkdir()
+        self.state = self.sandbox / "release-state"
+        for index in (INDEX, NEXT_INDEX):
+            save_manifest(self.registry, SOURCE + "13", index)
+        self.latest = tag_path(self.registry, SOURCE + "13:latest")
+        self.latest.write_text(INDEX)
 
     def start(self, target, mirrors=MIRRORS[:1], trace=None, signing_key=None,
-              verify_key=None, **overrides):
+              verify_key=None, versions=None, expected=None, make_args=(), **overrides):
         env = {
             **os.environ,
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "TMPDIR": str(self.sandbox),
+            "FAKE_REGISTRY_DIR": str(self.registry),
             "FAKE_CLI_DIR": str(trace or self.trace),
             "COSIGN_PASSWORD": "test-passphrase",
             **overrides,
         }
-        for name in ("VERSIONS", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"):
+        for name in ("VERSIONS", "EXPECTED_DIGEST", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"):
             env.pop(name, None)
         key_args = []
         if signing_key is not None:
             key_args.append(f"COSIGN_KEY={signing_key}")
         if verify_key is not None:
             key_args.append(f"VERIFY_KEY={verify_key}")
+        if versions is not None:
+            key_args.append(f"VERSIONS={versions}")
+        if expected is not None:
+            key_args.append(f"EXPECTED_DIGEST={expected}")
         return subprocess.Popen(
             [
-                "make", target, f"SRC_PREFIX={SOURCE}",
+                "make", *([target] if target else []), f"PYTHON={sys.executable}", f"SRC_PREFIX={SOURCE}",
+                f"RELEASE_STATE_DIR={self.state}",
                 f"DST_REGISTRIES={' '.join(mirrors)}",
-                *key_args,
+                *key_args, *make_args,
             ],
             cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True,
@@ -75,10 +91,8 @@ class ImageWorkflowTest(unittest.TestCase):
         self.assertEqual(process.returncode == 0, success, output)
 
     def calls(self, trace=None):
-        return [
-            json.loads(line)
-            for line in ((trace or self.trace) / "calls.jsonl").read_text().splitlines()
-        ]
+        log = (trace or self.trace) / "calls.jsonl"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def cosign_commands(self):
         return [call["args"] for call in self.calls() if call["tool"] == "cosign"]
@@ -108,6 +122,10 @@ class ImageWorkflowTest(unittest.TestCase):
             and a[-1].startswith(SOURCE)
         ]
         self.assertEqual(source_digests, [source + ":latest"])
+
+        promoted_tags = [a[-1] for t, a in tools if t == "regctl"
+                         and a[:2] == ["image", "copy"] and "@" not in a[-1]]
+        self.assertCountEqual(promoted_tags, [mirror + ":13" for mirror in MIRRORS])
 
         scans = [a for t, a in tools if t == "syft"]
         self.assertEqual(len(scans), len(PLATFORMS))
@@ -142,11 +160,12 @@ class ImageWorkflowTest(unittest.TestCase):
                     }
                     self.assertEqual(types, {"spdxjson", "cyclonedx"})
                 for kind, collection in (("spdxjson", "packages"), ("cyclonedx", "components")):
-                    attached = json.loads(predicate_path(self.trace, subject, kind).read_text())
-                    self.assertEqual([p["name"] for p in attached[collection]], ["libc6:" + architecture])
+                    attached = json.loads(predicate_path(self.registry, subject, kind).read_text())
+                    self.assertIn("libc6:" + architecture, [p["name"] for p in attached[collection]])
+            self.assertEqual(tag_path(self.registry, mirror + ":13").read_text(), INDEX)
         writes = [c for c in calls if c["tool"] == "cosign" and c["args"][0] in ("sign", "attest")]
         self.assertEqual(sum(c["args"][0] == "sign" for c in writes), len(MIRRORS))
-        self.assertTrue(all(c["password_inherited"] for c in writes))
+        self.assertEqual([c for c in calls if c["password_inherited"]], writes)
         self.assertTrue(all("@" in c["args"][-1] for c in writes))
         self.assertEqual(self.keys_used("sign", "attest"), {
             Path.home() / ".config/cosign/nethost-debian/debian-13.key"
@@ -154,7 +173,9 @@ class ImageWorkflowTest(unittest.TestCase):
         self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.default_pub})
 
     def test_process_accepts_custom_signing_and_verification_keys(self):
-        self.finish(self.start("process", signing_key=self.key, verify_key=self.pub), success=True)
+        self.finish(self.start("process", signing_key=self.key, verify_key=self.pub,
+                               make_args=("COSIGN_PASSWORD=test-passphrase",)), success=True)
+        self.assertFalse(any(call["password_in_make_flags"] for call in self.calls()))
         self.assertEqual(self.keys_used("sign", "attest"), {self.key})
         self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.pub})
 
@@ -213,14 +234,19 @@ class ImageWorkflowTest(unittest.TestCase):
         self.assertEqual(copies, [repo + "@" + INDEX for repo in MIRRORS])
 
     def test_verify_rejects_a_tag_that_moves_during_verification(self):
+        for mirror in MIRRORS:
+            seed_release(self.registry, mirror)
         self.finish(self.start("verify", MIRRORS, FAKE_MOVING_TAG=MIRRORS[1] + ":13"), success=False)
 
     def test_empty_verify_key_uses_debian_13_public_key(self):
+        seed_release(self.registry, MIRRORS[0])
         self.finish(self.start("verify", verify_key=""), success=True)
         self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.default_pub})
 
     def test_verify_accepts_signed_documents_and_propagates_cli_failures(self):
+        seed_release(self.registry, MIRRORS[0])
         self.finish(self.start("verify"), success=True)
+        self.assertFalse(any(call["password_inherited"] for call in self.calls()))
         verified = {
             (a[-1], a[a.index("--type") + 1])
             for a in self.cosign_commands() if a[0] == "verify-attestation"
@@ -234,6 +260,7 @@ class ImageWorkflowTest(unittest.TestCase):
                 self.finish(self.start("verify", FAKE_FAILURE=failure), success=False)
 
     def test_verify_rejects_malformed_signed_predicates(self):
+        seed_release(self.registry, MIRRORS[0])
         for kind, defect in (
             ("spdxjson", "string-predicate"), ("spdxjson", "wrong-subject"),
             ("cyclonedx", "wrong-type"), ("cyclonedx", "empty-inventory"),
@@ -241,22 +268,148 @@ class ImageWorkflowTest(unittest.TestCase):
             with self.subTest(kind=kind, defect=defect):
                 self.finish(self.start("verify", FAKE_BAD_PAYLOAD=f"{kind}:{defect}"), success=False)
 
-    def test_concurrent_runs_keep_scan_outputs_private_and_clean_up(self):
+    def test_bare_make_and_archived_versions_do_not_start_a_release(self):
+        self.finish(self.start(None), success=True)
+        self.assertFalse(self.calls())
+        for version in ("10", "11", "12"):
+            with self.subTest(version=version):
+                self.finish(self.start("process", versions=f"13 {version}"), success=False)
+                self.assertFalse(self.calls())
+
+    def test_latest_is_rejected_before_registry_access(self):
+        for target in ("verify", "process"):
+            with self.subTest(target=target):
+                trace = self.sandbox / target
+                trace.mkdir()
+                self.finish(self.start(target, trace=trace, versions="latest"), success=False)
+                self.assertFalse(self.calls(trace))
+
+    def test_verify_requires_existing_signatures_and_attestations(self):
+        self.finish(self.start("verify"), success=False)
+        mirror = MIRRORS[0]
+        save_manifest(self.registry, mirror, INDEX)
+        tag_path(self.registry, mirror + ":13").write_text(INDEX)
+        self.finish(self.start("verify"), success=False)
+        seed_release(self.registry, mirror)
+        child = next(iter(PLATFORMS.values()))
+        predicate_path(self.registry, f"{mirror}@{child}", "spdxjson").unlink()
+        self.finish(self.start("verify"), success=False)
+
+    def test_retry_finishes_the_original_partial_release(self):
+        for mirror in MIRRORS:
+            seed_release(self.registry, mirror, NEXT_INDEX)
+        self.finish(self.start(
+            "process", MIRRORS, FAKE_FAILURE="promote", FAKE_FAILURE_IMAGE=MIRRORS[1] + ":13",
+        ), success=False)
+        tags = [tag_path(self.registry, mirror + ":13") for mirror in MIRRORS]
+        self.assertEqual([p.read_text() for p in tags], [INDEX, NEXT_INDEX])
+
+        self.latest.write_text(NEXT_INDEX)
+        before = len(self.calls())
+        self.finish(self.start("process", MIRRORS, expected=NEXT_INDEX), success=False)
+        self.assertEqual(len(self.calls()), before)
+        self.finish(self.start("process", list(reversed(MIRRORS))), success=True)
+        self.assertEqual([p.read_text() for p in tags], [INDEX, INDEX])
+
+        # This other index is signed on both mirrors, but does not match the completed release.
+        for path in tags:
+            path.write_text(NEXT_INDEX)
+        self.finish(self.start("verify", MIRRORS), success=False)
+        self.finish(self.start("verify", MIRRORS, expected=INDEX), success=False)
+
+    def test_verify_can_pin_a_digest_without_a_local_release_record(self):
+        seed_release(self.registry, MIRRORS[0], NEXT_INDEX)
+        self.finish(self.start("verify", expected=INDEX), success=False)
+        self.finish(self.start("verify", expected=NEXT_INDEX), success=True)
+
+    def test_pinned_retry_cannot_republish_an_obsolete_digest_after_a_new_release(self):
+        tag = tag_path(self.registry, MIRRORS[0] + ":13")
+        self.finish(self.start("process", FAKE_FAILURE="promote"), success=False)
+        self.latest.write_text(NEXT_INDEX)
+        self.finish(self.start("process", expected=INDEX), success=True)
+        self.assertEqual(tag.read_text(), INDEX)
+        self.finish(self.start("process"), success=True)
+        self.assertEqual(tag.read_text(), NEXT_INDEX)
+
+        before = len(self.calls())
+        self.finish(self.start("process", expected=INDEX), success=False)
+        writes = [call for call in self.calls()[before:]
+                  if call["args"][0] in ("sign", "attest") or call["args"][:2] == ["image", "copy"]]
+        self.assertFalse(writes)
+        self.assertEqual(tag.read_text(), NEXT_INDEX)
+
+    def test_historical_signed_report_cannot_mask_a_missing_new_report(self):
+        mirror = MIRRORS[0]
+        seed_release(self.registry, mirror)
+        child = next(iter(PLATFORMS.values()))
+        saved = predicate_path(self.registry, f"{mirror}@{child}", "cyclonedx")
+        old_report = json.loads(saved.read_text())
+        old_report["components"][0]["name"] = "previous-inventory"
+        saved.write_text(json.dumps(old_report) + "\n")
+        self.finish(self.start("process", FAKE_DROP_ATTESTATION="cyclonedx"), success=False)
+        self.assertFalse(any(c["args"][:2] == ["image", "copy"] and c["args"][-1].endswith(":13")
+                             for c in self.calls()))
+
+    def test_concurrent_processes_resolve_latest_inside_the_release_lock(self):
+        self.check_contending_publishers("promote", interrupt_first=False)
+
+    def test_in_flight_tag_write_keeps_the_lock_after_its_publisher_dies(self):
+        self.check_contending_publishers("promote", interrupt_first=True)
+
+    def test_in_flight_signature_keeps_the_lock_after_its_publisher_dies(self):
+        self.check_contending_publishers("sign", interrupt_first=True)
+
+    def test_in_flight_attestation_keeps_the_lock_after_its_publisher_dies(self):
+        self.check_contending_publishers("attest", interrupt_first=True)
+
+    def check_contending_publishers(self, operation, interrupt_first):
         other = self.sandbox / "second"
         other.mkdir()
-        processes = [self.start("process", trace=trace) for trace in (self.trace, other)]
-        for process in processes:
-            self.finish(process, success=True)
-        paths = []
+        mirror = MIRRORS[0]
+        first = self.start("process", FAKE_PAUSE_ACTION=operation)
+        ready, resume = self.trace / "writer-ready", self.trace / "resume"
+        second = None
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                self.assertIsNone(first.poll(), f"first publisher exited before {operation}")
+                self.assertLess(time.monotonic(), deadline, f"first publisher did not reach {operation}")
+                time.sleep(0.02)
+            if interrupt_first:
+                # The in-flight registry writer survives its publishing parent.
+                os.kill(int((self.trace / "publisher-pid").read_text()), signal.SIGKILL)
+                self.assertNotEqual(first.wait(timeout=5), 0)
+            second = self.start("process", trace=other)
+            output = b""
+            deadline = time.monotonic() + 10
+            while b"Waiting for Debian 13 release lock" not in output:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, output)
+                self.assertTrue(select.select([second.stdout], [], [], remaining)[0], output)
+                chunk = os.read(second.stdout.fileno(), 4096)
+                self.assertTrue(chunk, output)
+                output += chunk
+            self.assertFalse(self.calls(other))
+            self.latest.write_text(NEXT_INDEX)
+        finally:
+            resume.touch()
+            try:
+                self.finish(first, success=not interrupt_first)
+            finally:
+                if second is not None:
+                    self.finish(second, success=True)
+        # A completed first release permits the next upstream digest; an interrupted one resumes A.
+        expected = INDEX if interrupt_first else NEXT_INDEX
+        self.assertEqual(tag_path(self.registry, mirror + ":13").read_text(), expected)
+        directories = []
         for trace in (self.trace, other):
-            outputs = {
-                self.work / arg.split("=", 1)[1] for c in self.calls(trace)
-                if c["tool"] == "syft" for arg in c["args"] if "=" in arg
-            }
-            self.assertTrue(outputs)
-            self.assertFalse(any(path.exists() for path in outputs))
-            paths.append(outputs)
-        self.assertTrue(paths[0].isdisjoint(paths[1]))
+            paths = {Path(arg.split("=", 1)[1]) for c in self.calls(trace) if c["tool"] == "syft"
+                     for arg in c["args"] if "=" in arg}
+            self.assertTrue(paths)
+            if trace == other or not interrupt_first or operation == "promote":
+                self.assertFalse(any(path.exists() for path in paths))
+            directories.append({path.parent for path in paths})
+        self.assertTrue(directories[0].isdisjoint(directories[1]))
 
 
 if __name__ == "__main__":
