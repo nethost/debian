@@ -2,8 +2,7 @@
 
 ## Overview
 
-**`nethost/debian`** is a minimal, production-ready container base image, fully compatible with [Google’s distroless static-debian](https://github.com/GoogleContainerTools/distroless) image.  
-This image includes only the essential runtime environment (filesystem, root certificates, time zone data, etc.), and **excludes** any shell, package manager, or debugging tools.
+**`nethost/debian`** mirrors Google’s Distroless `base-nossl-debian` images. The runtime includes glibc, root CA certificates, and time zone data. It excludes libssl, shells, package managers, and debugging tools.
 
 It is designed for running statically compiled applications (such as Go or Rust binaries) in secure, lightweight, and modern cloud-native environments.
 
@@ -11,23 +10,21 @@ It is designed for running statically compiled applications (such as Go or Rust 
 
 ## Features
 
-- **Ultra lightweight**: Image size is only a few MB, enabling fast pulls and startup.
 - **Maximum security**: No shell, no package manager, no debugging tools – reduces attack surface and vulnerabilities.
-- **Fully compatible**: Drop-in replacement for Google’s distroless static-debian image.
 - **Cloud-native ready**: Suited for Kubernetes, serverless, CI/CD pipelines, and other production-grade deployments.
 
 ---
 
 ## Usage Example
 
-Assuming you have a statically compiled Go application:
+This example uses the published Debian 12 archive tag. The release workflow now targets Debian 13.
 
 ```dockerfile
 # Stage 1: Build your app
 FROM golang:1.21 AS builder
 WORKDIR /app
 COPY . .
-RUN go build -o myapp
+RUN CGO_ENABLED=0 go build -o myapp
 
 # Stage 2: Minimal runtime
 FROM nethost/debian:12
@@ -42,7 +39,7 @@ CMD ["/myapp"]
 ## Notes
 
 - This image **does not** include shell (`sh`/`bash`), package managers (`apt`/`yum`/`apk`), or debugging utilities.
-- All dependencies (including dynamic libraries, certificates, config files, etc.) must be included via multi-stage builds.
+- Copy any additional shared libraries, private CA certificates, or configuration your application needs into the final image.
 - For troubleshooting, consider using a debug sidecar container or ephemeral containers with your orchestrator.
 
 ---
@@ -55,6 +52,24 @@ CMD ["/myapp"]
 
 ---
 
+## Publishing and verification
+
+`make process` defaults to Debian 13. Existing tags for Debian 10, 11, and 12 are archives.
+
+The offline tests need GNU Make and Python 3.8 or later. Verification also uses regctl and Cosign. Publishing additionally needs Syft and write access to each destination registry. The workflow was tested with regctl 0.12.0, Cosign 3.1.6, and Syft 1.57.2.
+
+Set `COSIGN_PASSWORD` in the release environment when the private key requires a password. The commands below use the private key at `../cosign.key` and the public key in this repository. Override `COSIGN_KEY`, `VERIFY_KEY`, `VERSIONS`, or `DST_REGISTRIES` on the Make command line as needed.
+
+```sh
+make test      # Run the offline regression tests
+make process   # Publish to the configured registries
+make verify    # Read-only verification of the configured release tags
+```
+
+For each version, the publisher verifies the upstream Distroless signature and scans each platform manifest by digest. It signs the index and attaches structured SPDX and CycloneDX reports to each platform digest in every destination. Once verification succeeds in all destinations, it updates the version tags. If a registry fails during the final tag updates, rerun the release and use `make verify` to check that all mirrors resolve to the same index.
+
+`make verify` checks the index signature and both SBOM attestations for every platform. Historical images with index-only SBOMs do not satisfy these checks.
+
 ## References
 
 - [GoogleContainerTools/distroless (GitHub)](https://github.com/GoogleContainerTools/distroless)
@@ -64,4 +79,4 @@ CMD ["/myapp"]
 
 ## License
 
-This image is fully compatible with and follows the licensing of [Google’s distroless static-debian](https://github.com/GoogleContainerTools/distroless).
+The repository scripts are distributed under the [MIT License](LICENSE). The mirrored image contains software under its respective upstream licenses.
