@@ -14,7 +14,9 @@ def digest(value):
     return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
-INDEX = digest("image index")
+UPSTREAM = digest("upstream image index")
+NEXT_UPSTREAM = digest("next upstream image index")
+INDEX = digest("tini " + UPSTREAM)
 PLATFORMS = {"amd64": digest("amd64 manifest"), "arm64": digest("arm64 manifest")}
 PREDICATE_TYPES = {
     "spdxjson": "https://spdx.dev/Document",
@@ -22,7 +24,7 @@ PREDICATE_TYPES = {
 }
 
 
-NEXT_INDEX = digest("next image index")
+NEXT_INDEX = digest("tini " + NEXT_UPSTREAM)
 SOURCE = "upstream.invalid/distroless/base-nossl-debian"
 IMAGE_TYPE = "application/vnd.oci.image.manifest.v1+json"
 
@@ -34,6 +36,9 @@ def platform_digests(index):
 
 
 def state_path(registry, kind, *names):
+    if kind == "manifest" and names[0].startswith("ocidir://"):
+        directory, child = names[0][len("ocidir://"):].rsplit("@", 1)
+        return Path(directory) / child.split(":")[1]
     key = hashlib.sha256(" ".join(names).encode()).hexdigest()
     return registry / f"{kind}-{key}"
 
@@ -63,8 +68,20 @@ def save_manifest(registry, repo, index):
         }))
 
 
+def build_image(source, upstream_index, directory):
+    """Test double for OCI assembly, which has its own byte-level regression tests."""
+    if os.environ.get("FORBID_FIXTURE_BUILD"):
+        raise AssertionError("retry rebuilt the saved release")
+    directory.mkdir()
+    image = "ocidir://" + str(directory)
+    index = digest("tini " + upstream_index)
+    save_manifest(Path(os.environ["FAKE_REGISTRY_DIR"]), image, index)
+    return image, index
+
+
 def sbom(kind, repo, child, arch):
     package = f"libc6:{arch}"
+    purl = f"pkg:deb/debian/tini@0.19.0-3%2Bb8?arch={arch}&distro=debian-13"
     if kind == "spdxjson":
         return {
             "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "dataLicense": "CC0-1.0",
@@ -72,6 +89,9 @@ def sbom(kind, repo, child, arch):
             "creationInfo": {"creators": ["Tool: syft"], "created": "2026-01-01T00:00:00Z"},
             "packages": [
                 {"SPDXID": "SPDXRef-libc6", "name": package, "downloadLocation": "NOASSERTION"},
+                {"SPDXID": "SPDXRef-tini", "name": "tini", "versionInfo": "0.19.0-3+b8",
+                 "downloadLocation": "NOASSERTION", "externalRefs": [{
+                     "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": purl}]},
                 {"SPDXID": "SPDXRef-Image", "name": repo, "versionInfo": child,
                  "downloadLocation": "NOASSERTION", "primaryPackagePurpose": "CONTAINER"},
             ],
@@ -82,7 +102,8 @@ def sbom(kind, repo, child, arch):
         return {
             "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
             "metadata": {"component": {"type": "container", "name": repo, "version": child}},
-            "components": [{"type": "library", "name": package}],
+            "components": [{"type": "library", "name": package},
+                           {"type": "library", "name": "tini", "version": "0.19.0-3+b8", "purl": purl}],
         }
     raise ValueError(f"unknown SBOM format: {kind}")
 
@@ -167,13 +188,17 @@ def run():
                 if not state_path(registry, "manifest", image).exists():
                     sys.exit(f"image not found: {image}")
                 result = image.rsplit("@", 1)[1]
-                if os.environ.get("FAKE_WRONG_COPY") == "1" and not image.startswith(SOURCE):
+                if os.environ.get("FAKE_WRONG_COPY") == "1" and not image.startswith((SOURCE, "ocidir://")):
                     result = digest("unexpected payload")
             else:
                 result = tag_path(registry, image).read_text()
                 if image == os.environ.get("FAKE_MOVING_TAG"):
                     tag_path(registry, image).write_text(NEXT_INDEX)
             print(result)
+        elif args[:2] == ["image", "export"]:
+            src, target = args[-2:]
+            assert state_path(registry, "manifest", src).exists()
+            Path(target).write_text(src)
         elif args[:2] == ["manifest", "get"]:
             print(state_path(registry, "manifest", image).read_text())
         elif args[:2] == ["image", "copy"]:
@@ -194,17 +219,22 @@ def run():
             raise ValueError(args)
     elif tool == "syft":
         fail_if("scan")
-        image = next(arg for arg in args if arg.startswith("registry:"))
-        repo, scanned_digest = image[len("registry:"):].rsplit("@", 1)
+        archive = next(arg for arg in args if arg.startswith("oci-archive:"))
+        repo = option("--source-name")
+        scanned_digest = option("--source-version")
+        assert Path(archive[len("oci-archive:"):]).read_text().endswith("@" + scanned_digest)
         architecture = option("--platform").split("/")[1]
-        assert state_path(registry, "manifest", f"{repo}@{scanned_digest}").exists()
         for i, arg in enumerate(args):
             if arg in ("-o", "--output"):
                 fmt, output = args[i + 1].split("=", 1)
                 kind = {"spdx-json": "spdxjson", "cyclonedx-json": "cyclonedx"}[
                     fmt.split("@", 1)[0]
                 ]
-                Path(output).write_text(json.dumps(sbom(kind, repo, scanned_digest, architecture)))
+                report = sbom(kind, repo, scanned_digest, architecture)
+                if os.environ.get("FAKE_OMIT_TINI") == kind:
+                    field = "packages" if kind == "spdxjson" else "components"
+                    report[field] = [item for item in report[field] if item["name"] != "tini"]
+                Path(output).write_text(json.dumps(report))
     elif tool == "cosign":
         if args[0] == "verify":
             if "--certificate-identity" in args:

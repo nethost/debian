@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-from fake_cli import INDEX, NEXT_INDEX, PLATFORMS, SOURCE, predicate_path, save_manifest, seed_release, tag_path
+from fake_cli import INDEX, NEXT_INDEX, NEXT_UPSTREAM, PLATFORMS, SOURCE, UPSTREAM, predicate_path, save_manifest, seed_release, tag_path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +26,10 @@ class ImageWorkflowTest(unittest.TestCase):
         self.work.mkdir()
         shutil.copy2(ROOT / "Makefile", self.work)
         shutil.copytree(ROOT / "scripts", self.work / "scripts")
+        shutil.copy2(ROOT / "tests/fake_cli.py", self.work / "scripts/fake_cli.py")
+        # Isolate external Debian package downloads; exercise the real publisher and state.
+        with (self.work / "scripts/tini_image.py").open("a") as builder:
+            builder.write("\nfrom fake_cli import build_image\n")
         self.bin = self.sandbox / "bin"
         self.bin.mkdir()
         for name in ("regctl", "syft", "cosign"):
@@ -43,10 +47,10 @@ class ImageWorkflowTest(unittest.TestCase):
         self.registry = self.sandbox / "registry"
         self.registry.mkdir()
         self.state = self.sandbox / "release-state"
-        for index in (INDEX, NEXT_INDEX):
+        for index in (UPSTREAM, NEXT_UPSTREAM):
             save_manifest(self.registry, SOURCE + "13", index)
         self.latest = tag_path(self.registry, SOURCE + "13:latest")
-        self.latest.write_text(INDEX)
+        self.latest.write_text(UPSTREAM)
 
     def start(self, target, mirrors=MIRRORS[:1], trace=None, signing_key=None,
               verify_key=None, versions=None, expected=None, make_args=(), **overrides):
@@ -112,9 +116,12 @@ class ImageWorkflowTest(unittest.TestCase):
             (i, a) for i, (t, a) in enumerate(tools)
             if t == "cosign" and "--certificate-identity" in a
         ]
+        state = json.loads((self.state / "debian-13.json").read_text())
+        self.assertEqual((state["upstream_digest"], state["digest"]), (UPSTREAM, INDEX))
+        self.assertNotEqual(UPSTREAM, INDEX)
         self.assertEqual(len(source_checks), 1)
         checked_at, source_args = source_checks[0]
-        self.assertIn(source + "@" + INDEX, source_args)
+        self.assertIn(source + "@" + UPSTREAM, source_args)
         self.assertIn("https://accounts.google.com", source_args)
         self.assertIn("keyless@distroless.iam.gserviceaccount.com", source_args)
         source_digests = [
@@ -130,7 +137,7 @@ class ImageWorkflowTest(unittest.TestCase):
         scans = [a for t, a in tools if t == "syft"]
         self.assertEqual(len(scans), len(PLATFORMS))
         for arch, child in PLATFORMS.items():
-            scan, = [a for a in scans if any(arg.endswith("@" + child) for arg in a)]
+            scan, = [a for a in scans if child in a]
             self.assertIn("linux/" + arch, scan)
             formats = {arg.split("@")[0].split("=")[0] for arg in scan if "=" in arg}
             self.assertEqual(formats, {"spdx-json", "cyclonedx-json"})
@@ -139,7 +146,7 @@ class ImageWorkflowTest(unittest.TestCase):
             locked = mirror + "@" + INDEX
             staging, = [
                 i for i, (t, a) in enumerate(tools) if t == "regctl"
-                and a[:2] == ["image", "copy"] and a[-2:] == [source + "@" + INDEX, locked]
+                and a[:2] == ["image", "copy"] and a[-2].startswith("ocidir://") and a[-2].endswith("@" + INDEX) and a[-1] == locked
             ]
             self.assertLess(checked_at, staging)
             publish, = [
@@ -226,12 +233,33 @@ class ImageWorkflowTest(unittest.TestCase):
         self.finish(self.start("process", FAKE_WRONG_COPY="1"), success=False)
         self.assertFalse(any(c["args"][0] == "sign" for c in self.calls()))
 
+    def test_missing_tini_in_either_format_blocks_all_registry_writes(self):
+        for kind in ("spdxjson", "cyclonedx"):
+            with self.subTest(kind=kind):
+                self.finish(self.start("process", FAKE_OMIT_TINI=kind), success=False)
+                self.assertFalse(any(c["args"][:2] == ["image", "copy"] for c in self.calls()))
+                self.assertFalse(self.keys_used("attest", "sign"))
+
+    def test_source_digest_cannot_be_promoted_as_the_finished_product(self):
+        self.finish(self.start("process", expected=UPSTREAM), success=False)
+        self.assertFalse(any(c["args"][:2] == ["image", "copy"] for c in self.calls()))
+        self.assertFalse((self.state / "debian-13.json").exists())
+
+    def test_published_record_from_mirror_only_workflow_upgrades(self):
+        self.state.mkdir()
+        record = {"status": "published", "source": SOURCE + "13",
+                  "destinations": MIRRORS[:1], "digest": UPSTREAM}
+        path = self.state / "debian-13.json"
+        path.write_text(json.dumps(record))
+        self.finish(self.start("process"), success=True)
+        self.assertEqual(json.loads(path.read_text())["digest"], INDEX)
+
     def test_second_mirror_failure_keeps_all_version_tags_unchanged(self):
         self.finish(self.start(
             "process", MIRRORS, FAKE_FAILURE="verify-cyclonedx", FAKE_FAILURE_IMAGE=MIRRORS[1],
         ), success=False)
         copies = [c["args"][-1] for c in self.calls() if c["args"][:2] == ["image", "copy"]]
-        self.assertEqual(copies, [repo + "@" + INDEX for repo in MIRRORS])
+        self.assertCountEqual(copies, [repo + "@" + INDEX for repo in MIRRORS])
 
     def test_verify_rejects_a_tag_that_moves_during_verification(self):
         for mirror in MIRRORS:
@@ -304,11 +332,11 @@ class ImageWorkflowTest(unittest.TestCase):
         tags = [tag_path(self.registry, mirror + ":13") for mirror in MIRRORS]
         self.assertEqual([p.read_text() for p in tags], [INDEX, NEXT_INDEX])
 
-        self.latest.write_text(NEXT_INDEX)
+        self.latest.write_text(NEXT_UPSTREAM)
         before = len(self.calls())
         self.finish(self.start("process", MIRRORS, expected=NEXT_INDEX), success=False)
         self.assertEqual(len(self.calls()), before)
-        self.finish(self.start("process", list(reversed(MIRRORS))), success=True)
+        self.finish(self.start("process", list(reversed(MIRRORS)), FORBID_FIXTURE_BUILD="1"), success=True)
         self.assertEqual([p.read_text() for p in tags], [INDEX, INDEX])
 
         # This other index is signed on both mirrors, but does not match the completed release.
@@ -325,7 +353,7 @@ class ImageWorkflowTest(unittest.TestCase):
     def test_pinned_retry_cannot_republish_an_obsolete_digest_after_a_new_release(self):
         tag = tag_path(self.registry, MIRRORS[0] + ":13")
         self.finish(self.start("process", FAKE_FAILURE="promote"), success=False)
-        self.latest.write_text(NEXT_INDEX)
+        self.latest.write_text(NEXT_UPSTREAM)
         self.finish(self.start("process", expected=INDEX), success=True)
         self.assertEqual(tag.read_text(), INDEX)
         self.finish(self.start("process"), success=True)
@@ -390,7 +418,7 @@ class ImageWorkflowTest(unittest.TestCase):
                 self.assertTrue(chunk, output)
                 output += chunk
             self.assertFalse(self.calls(other))
-            self.latest.write_text(NEXT_INDEX)
+            self.latest.write_text(NEXT_UPSTREAM)
         finally:
             resume.touch()
             try:

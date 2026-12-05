@@ -2,7 +2,7 @@
 
 ## Overview
 
-**`nethost/debian`** mirrors Google’s Distroless `base-nossl-debian` images. The runtime includes glibc, root CA certificates, and time zone data. It excludes libssl, shells, package managers, and debugging tools.
+**`nethost/debian:13`** adds Debian’s precompiled static Tini at `/usr/bin/tini` to Google’s Distroless `base-nossl-debian13`. The runtime includes glibc, root CA certificates, and time zone data. It inherits the upstream time zone and process configuration. It excludes libssl, shells, package managers, and debugging tools.
 
 It can run statically linked applications and binaries that depend on the included glibc. The published base runs as root by default.
 
@@ -29,11 +29,13 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /app/myapp .
 
 # Stage 2: Minimal runtime
-FROM nethost/debian:13@sha256:f21fdfe4ede467d9ea8a6caaec1f8381ea4502243a3e8bb1c43df80c6fbaaeae
+FROM nethost/debian:13@sha256:d3b9752afb470d024790850e78da01ee5c376cd7f01442c2774a4d4198b9c926
 COPY --from=builder /app/myapp /myapp
 USER 65532:65532
 CMD ["/myapp"]
 ```
+
+To run Tini as PID 1, add `ENTRYPOINT ["/usr/bin/tini", "--"]` before the application's `CMD`. Without this line, the application starts directly. To check the installed binary, run `docker run --rm --entrypoint /usr/bin/tini nethost/debian:13 --version`.
 
 - All application logs should be written to stdout/stderr for collection by your container platform.
 
@@ -81,11 +83,13 @@ make verify VERSIONS=13    # Verify :13 in every configured registry
 
 To publish or verify a specific release, pass `EXPECTED_DIGEST=sha256:<64 lowercase hex digits>` to `make process` or `make verify`. Use the multi-platform index digest for a single Debian version.
 
-The publisher verifies the upstream Distroless signature and scans each platform manifest by digest. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
+The publisher verifies the upstream Distroless signature, checks each target architecture’s Debian package against its pinned SHA-256, and adds one layer containing Tini, its Debian copyright file and package status. Each build uses the six architecture-specific package hashes in `scripts/tini_image.py`. On a package update, check the hashes against the corresponding Packages indexes covered by Debian’s signed Release file.
 
-Before writing to any registry, the publisher records the verified upstream digest, source repository, and destination repositories in `RELEASE_STATE_DIR/debian-13.json`. The directory defaults to `$XDG_STATE_HOME/nethost/debian`, or `~/.local/state/nethost/debian` when `XDG_STATE_HOME` is unset. Run releases from a single publishing host, or use the same publishing identity and state directory on all hosts. A shared filesystem must support cross-host `flock` and atomic rename. The per-version lock file (`debian-13.lock`) serializes releases.
+The publisher exports each finished platform manifest by digest and scans it locally with Syft. Both SBOM formats must identify the Debian Tini package at the pinned version and the platform’s package architecture. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
 
-If publishing stops partway, rerun `make process` with the same source and destinations. It resumes the pending digest even if the upstream tag has moved. A different requested digest or repository set stops the retry. On success the record is marked as published. For a subsequent release, an explicit digest must match the last published index or the current upstream `latest`.
+Before writing to any registry, the publisher retains the built OCI layout under `RELEASE_STATE_DIR/images/<release digest hex>/` and records the verified upstream digest, derived index digest, source repository, and destination repositories in `RELEASE_STATE_DIR/debian-13.json`. The directory defaults to `$XDG_STATE_HOME/nethost/debian`, or `~/.local/state/nethost/debian` when `XDG_STATE_HOME` is unset. Run releases from a single publishing host, or use the same publishing identity and state directory on all hosts. A shared filesystem must support cross-host `flock` and atomic rename. The per-version lock file (`debian-13.lock`) serializes releases.
+
+If publishing stops partway, rerun `make process` with the same source and destinations. It resumes the pending digest even if the upstream tag has moved. A different requested digest or repository set stops the retry. On success the record is marked as published. A pending release reuses its saved OCI layout. If that layout is missing, the publisher rebuilds from the recorded upstream and checks the result against the pending digest. A fresh release builds from the current signed upstream. `EXPECTED_DIGEST` pins the derived index. Complete a pending mirror-only release with the previous publisher before upgrading.
 
 The Shanghai registry (`registry.cn-shanghai.aliyuncs.com`) rejects the empty OCI config used by Cosign 3 bundles. The publisher stores its index signature under `sha256-<index hex>.sig` and each platform's SBOM attestations under `sha256-<platform hex>.att`, using Docker media types. Keep these tags when removing old Debian versions. On registries that use `sha256-<hex>` tags to locate OCI referrers, keep those references for the current index and platforms as well.
 
@@ -100,4 +104,4 @@ The Shanghai registry (`registry.cn-shanghai.aliyuncs.com`) rejects the empty OC
 
 ## License
 
-The repository scripts are distributed under the [MIT License](LICENSE). The mirrored image contains software under its respective upstream licenses.
+The repository scripts are distributed under the [MIT License](LICENSE). The image contains software under its respective upstream licenses, including Debian’s Tini copyright file at `/usr/share/doc/tini/copyright`.

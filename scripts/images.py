@@ -1,6 +1,7 @@
-"""Sync distroless images by digest and verify the published platform SBOMs."""
+"""Publish Debian 13 with an opt-in Tini and verify the platform SBOMs."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-from attestations import validate_sbom, verify_attestations
+from attestations import validate_sbom, validate_tini, verify_attestations
 from release_state import digest, read_release, recorded_digest, release_lock, state_directory, write_release
+from tini_image import build_image
 
 
 INDEX_TYPES = {
@@ -67,7 +69,10 @@ def generate_reports(source, platforms, directory):
     for child, platform in platforms.items():
         image = f"{source}@{child}"
         print(f"Scanning {image}" + (f" ({platform})" if platform else ""), flush=True)
-        command = ["syft", "scan", f"registry:{image}"]
+        archive = directory / "platform.tar"
+        subprocess.run(["regctl", "image", "export", image, str(archive)], check=True)
+        command = ["syft", "scan", f"oci-archive:{archive}", "--source-name", "nethost/debian",
+                   "--source-version", child]
         if platform:
             command.extend(["--platform", platform])
         paths = {}
@@ -76,18 +81,21 @@ def generate_reports(source, platforms, directory):
             paths[kind] = path
             command.extend(["-o", f"{output_format}={path}"])
         subprocess.run(command, check=True)
+        archive.unlink()
         for kind, path in paths.items():
-            with path.open(encoding="utf-8") as stream:
-                validate_sbom(kind, json.load(stream))
+            document = json.loads(path.read_bytes())
+            validate_sbom(kind, document)
+            validate_tini(kind, document, platform)
         reports[child] = paths
     return reports
 
 
-def verify_image(repo, index, children, key, reports=None):
+def verify_image(repo, index, children, key, reports=None, *, require_tini=True):
     image = f"{repo}@{index}"
     subprocess.run(["cosign", "verify", "--key", key, image], check=True, stdout=subprocess.DEVNULL)
-    for child in children:
-        verify_attestations(f"{repo}@{child}", key, reports[child] if reports is not None else None)
+    for child, platform in children.items():
+        verify_attestations(f"{repo}@{child}", key, reports[child] if reports is not None else None,
+                            require_tini=require_tini, platform=platform)
 
 
 def verify_upstream(original):
@@ -106,7 +114,8 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
     platforms = platform_manifests(original)
     with tempfile.TemporaryDirectory(prefix="debian-sbom-") as directory:
         reports = generate_reports(source, platforms, Path(directory))
-        for repo in destinations:
+
+        def stage(repo):
             image = f"{repo}@{index}"
             print(f"Copying and signing {image}", flush=True)
             # An in-flight registry writer must retain the lock if its parent is interrupted.
@@ -128,6 +137,11 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
                     ], check=True, env=env, pass_fds=(lock_fd,))
             verify_image(repo, index, platforms, verify_key, reports)
 
+        # Each registry gets a single writer for its signature/referrers. Join every
+        # staged verification before publishing a version tag in any registry.
+        with ThreadPoolExecutor(max_workers=min(4, len(destinations))) as workers:
+            list(workers.map(stage, destinations))
+
     for repo in destinations:
         tag = f"{repo}:{version}"
         print(f"Publishing {tag} at {index}", flush=True)
@@ -146,11 +160,15 @@ def verify(version, destinations, key, pin, directory):
         print(f"No release digest recorded; checking mirror agreement at {expected}", flush=True)
     for repo in destinations:
         check_digest(f"{repo}:{version}", expected)
-    for repo in destinations:
+
+    def check_repo(repo):
         tag = f"{repo}:{version}"
         image = f"{repo}@{expected}"
         print(f"Verifying {tag} at {expected}", flush=True)
-        verify_image(repo, expected, platform_manifests(image), key)
+        verify_image(repo, expected, platform_manifests(image), key, require_tini=version == "13")
+
+    with ThreadPoolExecutor(max_workers=min(4, len(destinations))) as workers:
+        list(workers.map(check_repo, destinations))
     for repo in destinations:
         check_digest(f"{repo}:{version}", expected)
     if pin is None and recorded_digest(path) != recorded:
@@ -169,22 +187,43 @@ def release(version, destinations, source, signing_key, verify_key, signing_env,
         path = directory / f"debian-{version}.json"
         record = read_release(path)
         targets = sorted(destinations)
-        if record and record["status"] == "pending":
-            index = record["digest"]
+        pending = record is not None and record["status"] == "pending"
+        if pending:
             if record["source"] != source or record["destinations"] != targets:
-                raise ValueError(f"resume pending release {index} with the source and destinations in {path}")
-            if expected is not None and index != expected:
-                raise ValueError(f"pending release is {index}, requested {expected}")
+                raise ValueError(f"resume pending release {record['digest']} with the source and destinations in {path}")
+            if "upstream_digest" not in record:
+                raise ValueError("finish the pending mirror-only release with the previous publisher before upgrading")
+            if expected is not None and record["digest"] != expected:
+                raise ValueError(f"pending release is {record['digest']}, requested {expected}")
+
+        # EXPECTED_DIGEST always identifies the finished product. Only a recorded
+        # retry may select an older upstream; a fresh release must use current input.
+        retry = pending or (record and expected == record["digest"] and record["source"] == source
+                            and "upstream_digest" in record)
+        upstream = record["upstream_digest"] if retry else resolve(f"{source}:latest")
+        verify_upstream(f"{source}@{upstream}")
+        pin = record["digest"] if retry else expected
+        images = directory / "images"
+        images.mkdir(exist_ok=True)
+        if retry and (images / pin[7:]).is_dir():
+            index = pin
         else:
-            if expected and record and expected != record["digest"]:
-                # A delayed retry must not roll back a newer completed release.
-                check_digest(f"{source}:latest", expected)
-            index = expected or resolve(f"{source}:latest")
-        verify_upstream(f"{source}@{index}")
-        record = dict(status="pending", source=source, destinations=targets, digest=index)
+            with tempfile.TemporaryDirectory(prefix="build-", dir=images) as temporary:
+                layout = Path(temporary) / "image"
+                _, index = build_image(source, upstream, layout)
+                if pin is not None and index != pin:
+                    raise ValueError(f"built index {index} does not match requested release {pin}")
+                destination = images / index[7:]
+                if not destination.exists():
+                    layout.rename(destination)
+
+        local = "ocidir://" + str((images / index[7:]).resolve())
+        check_digest(f"{local}@{index}", index)
+        record = dict(status="pending", source=source, destinations=targets,
+                      upstream_digest=upstream, digest=index)
         write_release(path, record)
-        print(f"Debian {version} release digest {index} recorded in {path}", flush=True)
-        publish(version, destinations, source, index, signing_key, verify_key, signing_env, lock_fd)
+        print(f"Debian {version}: upstream {upstream}, release {index} recorded in {path}", flush=True)
+        publish(version, destinations, local, index, signing_key, verify_key, signing_env, lock_fd)
         write_release(path, {**record, "status": "published"})
 
 

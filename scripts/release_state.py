@@ -48,6 +48,8 @@ def read_release(path):
             or not all(isinstance(repo, str) and repo for repo in record["destinations"])):
         raise ValueError(f"invalid release record: {path}")
     digest(record.get("digest"))
+    if "upstream_digest" in record:
+        digest(record["upstream_digest"])
     return record
 
 

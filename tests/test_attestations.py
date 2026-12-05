@@ -7,9 +7,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from attestations import PREDICATE_TYPES, validate_sbom, verify_attestations
+from attestations import PREDICATE_TYPES, validate_sbom, validate_tini, verify_attestations
+from tini_image import PACKAGE_VERSION
 
 
 SPDX = {
@@ -43,6 +45,17 @@ def envelope(kind, document):
     })
 
 
+def tini_document(kind, purl, version=PACKAGE_VERSION):
+    if kind == "spdxjson":
+        return dict(SPDX, packages=[{
+            "SPDXID": "SPDXRef-Package-deb-tini", "name": "tini", "versionInfo": version,
+            "downloadLocation": "NOASSERTION", "externalRefs": [{
+                "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": purl,
+            }],
+        }])
+    return dict(CYCLONEDX, components=[{"name": "tini", "type": "library", "version": version, "purl": purl}])
+
+
 class AttestationTest(unittest.TestCase):
     @patch("urllib.request.urlopen", side_effect=AssertionError("schema lookup used the network"))
     def test_pinned_schemas_and_nonempty_inventory(self, urlopen):
@@ -64,6 +77,53 @@ class AttestationTest(unittest.TestCase):
             with self.subTest(kind=kind, document=document), self.assertRaises(ValueError):
                 validate_sbom(kind, document)
         urlopen.assert_not_called()
+
+    def test_debian_tini_matches_release_package_and_oci_platform(self):
+        prefix = "pkg:deb/debian/tini@" + quote(PACKAGE_VERSION, safe="")
+        arch_cases = {"linux/amd64": "amd64", "linux/arm64/v8": "arm64", "linux/arm/v7": "armhf",
+                      "linux/ppc64le": "ppc64el", "linux/s390x": "s390x", "linux/riscv64": "riscv64"}
+        for kind in PREDICATE_TYPES:
+            for platform, arch in arch_cases.items():
+                with self.subTest(kind=kind, platform=platform):
+                    doc = tini_document(kind, f"{prefix}?arch={arch}&distro=debian-13.8")
+                    validate_sbom(kind, doc)
+                    validate_tini(kind, doc, platform)
+            purl = f"{prefix}?arch=arm64&distro=debian-13.8"
+            for invalid in [
+                purl.replace("pkg:deb/debian/", "pkg:npm/"),
+                purl.replace("/debian/", "/ubuntu/"),
+                purl.replace("/tini@", "/different@"),
+                purl.replace(quote(PACKAGE_VERSION, safe=""), "9.9"),
+                purl.replace("arm64", "amd64"),
+                purl.replace("arch=arm64", "arch=amd64&arch=arm64"),
+                purl.replace("debian-13.8", "debian-12"),
+                purl + "#usr/bin/tini",
+            ]:
+                with self.subTest(kind=kind, purl=invalid), self.assertRaisesRegex(ValueError, "tini"):
+                    validate_tini(kind, tini_document(kind, invalid), "linux/arm64")
+            with self.assertRaisesRegex(ValueError, "tini"):
+                validate_tini(kind, tini_document(kind, purl, version="9.9"), "linux/arm64")
+            old_package = tini_document(kind, purl.replace(quote(PACKAGE_VERSION, safe=""), "9.9"), version="9.9")
+            with self.assertRaisesRegex(ValueError, "tini"):
+                validate_tini(kind, old_package, "linux/arm64")
+
+    def test_signed_tini_required_in_both_reports(self):
+        purl = "pkg:deb/debian/tini@" + quote(PACKAGE_VERSION, safe="") + "?arch=armhf&distro=debian-13"
+        historical = {"spdxjson": SPDX, "cyclonedx": CYCLONEDX}
+        replies = {kind: envelope(kind, doc) for kind, doc in historical.items()}
+
+        def cosign(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout=replies[args[args.index("--type") + 1]])
+
+        with patch("attestations.subprocess.run", cosign):
+            verify_attestations(IMAGE, "test.pub")
+            for kind in historical:
+                with self.assertRaisesRegex(ValueError, kind + ".*tini"):
+                    verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm/v7")
+                replies[kind] += "\n" + envelope(kind, tini_document(kind, purl))
+            verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm/v7")
+            with self.assertRaisesRegex(ValueError, "tini"):
+                verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm64")
 
     def test_publish_requires_current_predicates_but_verification_accepts_history(self):
         current = {"spdxjson": SPDX, "cyclonedx": CYCLONEDX}

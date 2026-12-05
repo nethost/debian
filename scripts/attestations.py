@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import parse_qs, unquote
 
 import fastjsonschema
+from tini_image import ARCHITECTURES, PACKAGE_VERSION
 
 
 PREDICATE_TYPES = {
@@ -22,6 +24,10 @@ REPORT_FORMATS = {
 CYCLONEDX_REFS = {
     "http://cyclonedx.org/schema/spdx.schema.json": "spdx.schema.json",
     "http://cyclonedx.org/schema/jsf-0.82.schema.json": "jsf-0.82.schema.json",
+}
+DEBIAN_ARCHITECTURES = {
+    "/".join(part for part in ("linux", arch, variant) if part): debian_arch
+    for (arch, variant), debian_arch in ARCHITECTURES.items()
 }
 
 
@@ -58,6 +64,36 @@ def validate_sbom(kind, document):
         name = package.get("name") if isinstance(package, dict) else None
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"{kind} SBOM contains an unnamed entry in {collection}")
+
+
+def validate_tini(kind, document, platform=None):
+    """Check the Debian package identity in an already schema-validated SBOM."""
+    if platform is not None and platform not in DEBIAN_ARCHITECTURES:
+        raise ValueError(f"unsupported tini platform: {platform}")
+    arches = DEBIAN_ARCHITECTURES.values() if platform is None else (DEBIAN_ARCHITECTURES[platform],)
+    for package in document[REPORT_FORMATS[kind][3]]:
+        if package["name"] != "tini":
+            continue
+        if kind == "spdxjson":
+            version = package.get("versionInfo")
+            purls = [ref["referenceLocator"] for ref in package.get("externalRefs", [])
+                     if ref["referenceCategory"] == "PACKAGE-MANAGER" and ref["referenceType"] == "purl"]
+        else:
+            version = package.get("version")
+            purls = [package.get("purl", "")]
+        if version != PACKAGE_VERSION:
+            continue
+        for purl in purls:
+            identity, _, query = purl.partition("?")
+            if "#" in purl or unquote(identity) != f"pkg:deb/debian/tini@{version}":
+                continue
+            qualifiers = parse_qs(query, keep_blank_values=True)
+            arch = qualifiers.get("arch", [])
+            distro = qualifiers.get("distro", [])
+            if (len(arch) == 1 and arch[0] in arches and len(distro) == 1
+                    and re.fullmatch(r"debian-13(?:\.[0-9]+)*", distro[0])):
+                return
+    raise ValueError(f"{kind} lacks Debian 13 tini {PACKAGE_VERSION} for {platform or 'a supported platform'}")
 
 
 def _check_envelope(envelope, kind, digest):
@@ -98,7 +134,7 @@ def _same_json(left, right):
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def verify_attestations(image, key, expected_reports=None):
+def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None):
     repository, separator, digest = image.rpartition("@sha256:")
     if not repository or not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError(f"expected a platform image by sha256 digest: {image}")
@@ -124,6 +160,8 @@ def verify_attestations(image, key, expected_reports=None):
             envelope, offset = decoder.raw_decode(output, offset)
             try:
                 predicate = _check_envelope(envelope, kind, digest)
+                if require_tini:
+                    validate_tini(kind, predicate, platform)
                 if expected_reports is not None and not _same_json(predicate, expected):
                     raise ValueError("signed predicate differs from this run's report")
             except ValueError as exc:
