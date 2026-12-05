@@ -6,8 +6,8 @@ DST_REGISTRIES = \
     quay.io/nethost/debian \
     ghcr.io/nethost/debian
 
-COSIGN_KEY = ../cosign.key
-VERIFY_KEY = ./cosign.pub
+COSIGN_KEY = $(HOME)/.config/cosign/nethost-debian/debian-13.key
+VERIFY_KEY = keys/debian-13.pub
 PYTHON ?= python3
 
 export VERSIONS SRC_PREFIX DST_REGISTRIES COSIGN_KEY VERIFY_KEY

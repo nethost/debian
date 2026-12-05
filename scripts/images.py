@@ -158,7 +158,7 @@ def main():
     action = parser.parse_args().action
     versions = setting("VERSIONS").split()
     destinations = setting("DST_REGISTRIES").split()
-    key = os.environ.get("VERIFY_KEY", "").strip() or "./cosign.pub"
+    key = os.environ.get("VERIFY_KEY", "").strip() or "keys/debian-13.pub"
     for version in versions:
         if action == "process":
             publish(version, destinations, setting("SRC_PREFIX") + version, setting("COSIGN_KEY"), key)

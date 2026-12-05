@@ -31,14 +31,15 @@ class ImageWorkflowTest(unittest.TestCase):
             command.chmod(0o755)
         self.key = self.sandbox / "test.key"
         self.pub = self.sandbox / "test.pub"
-        for key in (self.key, self.pub, self.work / "cosign.pub"):
+        self.default_pub = self.work / "keys" / "debian-13.pub"
+        self.default_pub.parent.mkdir()
+        for key in (self.key, self.pub, self.default_pub):
             key.write_text("test fixture")
         self.trace = self.sandbox / "trace"
         self.trace.mkdir()
 
-    def start(self, target, mirrors=MIRRORS[:1], trace=None, verify_key=None, **overrides):
-        if verify_key is None:
-            verify_key = self.pub
+    def start(self, target, mirrors=MIRRORS[:1], trace=None, signing_key=None,
+              verify_key=None, **overrides):
         env = {
             **os.environ,
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
@@ -49,11 +50,16 @@ class ImageWorkflowTest(unittest.TestCase):
         }
         for name in ("VERSIONS", "MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS"):
             env.pop(name, None)
+        key_args = []
+        if signing_key is not None:
+            key_args.append(f"COSIGN_KEY={signing_key}")
+        if verify_key is not None:
+            key_args.append(f"VERIFY_KEY={verify_key}")
         return subprocess.Popen(
             [
                 "make", target, f"SRC_PREFIX={SOURCE}",
                 f"DST_REGISTRIES={' '.join(mirrors)}",
-                f"COSIGN_KEY={self.key}", f"VERIFY_KEY={verify_key}",
+                *key_args,
             ],
             cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True,
@@ -76,6 +82,12 @@ class ImageWorkflowTest(unittest.TestCase):
 
     def cosign_commands(self):
         return [call["args"] for call in self.calls() if call["tool"] == "cosign"]
+
+    def keys_used(self, *commands):
+        return {
+            self.work / args[args.index("--key") + 1]
+            for args in self.cosign_commands() if args[0] in commands and "--key" in args
+        }
 
     def test_process_promotes_verified_digests_and_scans_once_per_platform(self):
         self.finish(self.start("process", MIRRORS), success=True)
@@ -136,6 +148,15 @@ class ImageWorkflowTest(unittest.TestCase):
         self.assertEqual(sum(c["args"][0] == "sign" for c in writes), len(MIRRORS))
         self.assertTrue(all(c["password_inherited"] for c in writes))
         self.assertTrue(all("@" in c["args"][-1] for c in writes))
+        self.assertEqual(self.keys_used("sign", "attest"), {
+            Path.home() / ".config/cosign/nethost-debian/debian-13.key"
+        })
+        self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.default_pub})
+
+    def test_process_accepts_custom_signing_and_verification_keys(self):
+        self.finish(self.start("process", signing_key=self.key, verify_key=self.pub), success=True)
+        self.assertEqual(self.keys_used("sign", "attest"), {self.key})
+        self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.pub})
 
     def test_failures_stop_promotion(self):
         for failure in ("verify-source", "scan", "copy", "sign", "verify-cyclonedx"):
@@ -163,13 +184,9 @@ class ImageWorkflowTest(unittest.TestCase):
     def test_verify_rejects_a_tag_that_moves_during_verification(self):
         self.finish(self.start("verify", MIRRORS, FAKE_MOVING_TAG=MIRRORS[1] + ":13"), success=False)
 
-    def test_empty_verify_key_uses_repository_public_key(self):
+    def test_empty_verify_key_uses_debian_13_public_key(self):
         self.finish(self.start("verify", verify_key=""), success=True)
-        keys = {
-            (self.work / a[a.index("--key") + 1]).resolve()
-            for a in self.cosign_commands() if "--key" in a
-        }
-        self.assertEqual(keys, {(self.work / "cosign.pub").resolve()})
+        self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.default_pub})
 
     def test_verify_accepts_signed_documents_and_propagates_cli_failures(self):
         self.finish(self.start("verify"), success=True)

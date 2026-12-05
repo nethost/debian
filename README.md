@@ -58,7 +58,9 @@ CMD ["/myapp"]
 
 The offline tests need GNU Make and Python 3.8 or later. Verification also uses regctl and Cosign. Publishing additionally needs Syft and write access to each destination registry. The workflow was tested with regctl 0.12.0, Cosign 3.1.6, and Syft 1.57.2.
 
-Set `COSIGN_PASSWORD` in the release environment when the private key requires a password. The commands below use the private key at `../cosign.key` and the public key in this repository. Override `COSIGN_KEY`, `VERIFY_KEY`, `VERSIONS`, or `DST_REGISTRIES` on the Make command line as needed.
+Debian 13 uses a new release signing key. Verify the index and its platform SBOMs with [keys/debian-13.pub](keys/debian-13.pub). Its SHA-256 fingerprint over DER SubjectPublicKeyInfo is `350a7d2c68f4afc312c0081e3cf9597f230b9e62876b26d64330cc8fc8d319b2`. The previous private key was lost. The archived Debian 10–12 images retain their signatures and their original verification key, [cosign.pub](cosign.pub).
+
+The default signing key path is `~/.config/cosign/nethost-debian/debian-13.key`. Supply its passphrase through `COSIGN_PASSWORD` in the release environment. Override `COSIGN_KEY`, `VERIFY_KEY`, `VERSIONS`, or `DST_REGISTRIES` on the Make command line as needed.
 
 ```sh
 make test      # Run the offline regression tests
