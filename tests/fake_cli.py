@@ -87,6 +87,7 @@ def run():
             "tool": tool,
             "args": args,
             "password_inherited": os.environ.get("COSIGN_PASSWORD") == "test-passphrase",
+            "docker_media_types": os.environ.get("COSIGN_DOCKER_MEDIA_TYPES"),
         }
         print(json.dumps(entry), file=log)
 

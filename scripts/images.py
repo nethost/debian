@@ -115,13 +115,19 @@ def publish(version, destinations, source, signing_key, verify_key):
             print(f"Copying and signing {image}", flush=True)
             subprocess.run(["regctl", "image", "copy", original, image], check=True)
             check_digest(image, index)
-            subprocess.run(["cosign", "sign", "--yes", "--key", signing_key, image], check=True)
+            signing_args = ["--yes", "--key", signing_key]
+            signing_env = None
+            if repo.startswith("registry.cn-shanghai.aliyuncs.com/"):
+                # Shanghai ACR rejects the empty OCI config used by Cosign 3 bundles.
+                signing_args.extend(["--new-bundle-format=false", "--use-signing-config=false"])
+                signing_env = {**os.environ, "COSIGN_DOCKER_MEDIA_TYPES": "1"}
+            subprocess.run(["cosign", "sign", *signing_args, image], check=True, env=signing_env)
             for child, paths in reports.items():
                 for kind, path in paths.items():
                     subprocess.run([
-                        "cosign", "attest", "--yes", "--key", signing_key,
+                        "cosign", "attest", *signing_args,
                         "--predicate", str(path), "--type", kind, f"{repo}@{child}",
-                    ], check=True)
+                    ], check=True, env=signing_env)
             verify_image(repo, index, platforms, verify_key)
 
     for repo in destinations:

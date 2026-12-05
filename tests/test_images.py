@@ -158,6 +158,37 @@ class ImageWorkflowTest(unittest.TestCase):
         self.assertEqual(self.keys_used("sign", "attest"), {self.key})
         self.assertEqual(self.keys_used("verify", "verify-attestation"), {self.pub})
 
+    def test_shanghai_acr_uses_legacy_format_only_for_signing_and_attesting(self):
+        host = "registry.cn-shanghai.aliyuncs.com"
+        acr = f"{host}/nethost/debian"
+        mirrors = [
+            acr, "docker.io/nethost/debian", "quay.io/nethost/debian", "ghcr.io/nethost/debian",
+            f"{host}.invalid/nethost/debian", f"mirror.invalid/{acr}",
+        ]
+        self.finish(self.start("process", mirrors, COSIGN_DOCKER_MEDIA_TYPES="0"), success=True)
+        self.finish(self.start("verify", [acr], COSIGN_DOCKER_MEDIA_TYPES="0"), success=True)
+
+        expected = {("sign", f"{acr}@{INDEX}", None)}
+        expected.update(
+            ("attest", f"{acr}@{child}", kind)
+            for child in PLATFORMS.values() for kind in ("spdxjson", "cyclonedx")
+        )
+        legacy_flags = {"--new-bundle-format=false", "--use-signing-config=false"}
+        skip_tlog = {"--tlog-upload=false", "--insecure-ignore-tlog", "--insecure-ignore-tlog=true"}
+        seen = []
+        for call in self.calls():
+            args = call["args"]
+            kind = args[args.index("--type") + 1] if "--type" in args else None
+            operation = (args[0], args[-1], kind)
+            legacy = call["tool"] == "cosign" and operation in expected
+            if legacy:
+                seen.append(operation)
+            flags = [a for a in args if a.startswith(("--new-bundle-format", "--use-signing-config"))]
+            self.assertCountEqual(flags, legacy_flags if legacy else (), operation)
+            self.assertEqual(call["docker_media_types"], "1" if legacy else "0", operation)
+            self.assertFalse(skip_tlog.intersection(args), operation)
+        self.assertCountEqual(seen, expected)
+
     def test_failures_stop_promotion(self):
         for failure in ("verify-source", "scan", "copy", "sign", "verify-cyclonedx"):
             with self.subTest(failure=failure):

@@ -70,7 +70,9 @@ make verify    # Read-only verification of the configured release tags
 
 For each version, the publisher verifies the upstream Distroless signature and scans each platform manifest by digest. It signs the index and attaches structured SPDX and CycloneDX reports to each platform digest in every destination. Once verification succeeds in all destinations, it updates the version tags. If a registry fails during the final tag updates, rerun the release and use `make verify` to check that all mirrors resolve to the same index.
 
-`make verify` checks the index signature and both SBOM attestations for every platform. Historical images with index-only SBOMs do not satisfy these checks.
+The Shanghai registry (`registry.cn-shanghai.aliyuncs.com`) rejects the empty OCI config used by Cosign 3 bundles. For this registry, the publisher stores signatures and attestations using legacy tags and Docker media types.
+
+`make verify` checks the index signature, both SBOM attestations for every platform, and their transparency log records. Historical images with index-only SBOMs do not satisfy these checks.
 
 ## References
 
