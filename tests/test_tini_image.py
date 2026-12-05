@@ -25,25 +25,36 @@ def sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def tar_bytes(files, mode="w:xz"):
+def tar_bytes(files, mode="w:xz", directories=()):
     target = io.BytesIO()
     with tarfile.open(fileobj=target, mode=mode) as archive:
+        for name in directories:
+            member = tarfile.TarInfo("./" + name if name else ".")
+            member.type, member.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(member)
         for name, content in files.items():
             member = tarfile.TarInfo("./" + name)
             member.size = len(content)
+            member.mode = 0o755 if name.startswith("usr/bin/") else 0o644
             archive.addfile(member, io.BytesIO(content))
     return target.getvalue()
 
 
-def package(arch):
+def package(arch, extra_control=None):
     control = f"Package: tini\nVersion: {tini.PACKAGE_VERSION}\nArchitecture: {arch}\n".encode()
+    files = {
+        "usr/bin/tini-static": b"static:" + arch.encode(), "usr/bin/tini": b"dynamic:" + arch.encode(),
+        "usr/share/doc/tini/copyright": b"license",
+        "usr/share/doc/tini/changelog.Debian.gz": b"changelog",
+        f"usr/share/doc/tini/changelog.Debian.{arch}.gz": b"build changelog",
+    }
+    checksums = "".join(f"{hashlib.md5(data).hexdigest()}  {name}\n" for name, data in files.items())
     parts = {
         "debian-binary": b"2.0\n",
-        "data.tar.xz": tar_bytes({
-            "usr/bin/tini-static": b"static:" + arch.encode(), "usr/bin/tini": b"dynamic",
-            "usr/share/doc/tini/copyright": b"license",
-        }),
-        "control.tar.xz": tar_bytes({"control": control}),
+        "data.tar.xz": tar_bytes(files, directories=("", "usr", "usr/bin", "usr/share", "usr/share/doc",
+                                                      "usr/share/doc/tini")),
+        "control.tar.xz": tar_bytes({"control": control, "md5sums": checksums.encode(), **(extra_control or {})},
+                                    directories=("",)),
     }
     payload = bytearray(b"!<arch>\n")
     for name, data in parts.items():
@@ -71,7 +82,7 @@ class TiniImageTest(unittest.TestCase):
         (self.blobs / key[7:]).write_bytes(data)
         return {"digest": key, "size": len(data), "mediaType": media_type}
 
-    def write_index(self, platforms, runtime=None):
+    def write_index(self, platforms, runtime=None, attestation=False):
         descriptors = []
         base_layer = self.put(tini.OCI + "layer.v1.tar", tar_bytes({
             "etc/timezone": b"Etc/UTC\n", "etc/localtime": b"TZif fixture",
@@ -91,13 +102,19 @@ class TiniImageTest(unittest.TestCase):
                 "config": self.put(tini.OCI + "config.v1+json", config),
                 "annotations": {"test": "original"},
             }
-            descriptors.append({**self.put(tini.MANIFEST, manifest), "platform": platform})
+            descriptors.append({**self.put(tini.MANIFEST, manifest), "platform": platform, "annotations": {
+                "org.opencontainers.image.base.name": "scratch", "org.opencontainers.image.revision": "upstream",
+                "org.opencontainers.image.source": "https://github.com/debuerreotype/docker-debian-artifacts.git",
+            }})
+        if attestation:
+            descriptors.append({**descriptors[0], "platform": {"os": "unknown", "architecture": "unknown"},
+                                "annotations": {"vnd.docker.reference.type": "attestation-manifest"}})
         index = {"schemaVersion": 2, "mediaType": tini.INDEX, "manifests": descriptors}
         root = self.put(tini.INDEX, index)
         (self.base / "index.json").write_text(json.dumps({**index, "manifests": [root]}))
         return root
 
-    def build(self, directory, upstream_digest):
+    def build(self, directory, upstream_digest, *, slim=False):
         def copy_from_registry(command, check):
             self.assertTrue(check)
             self.assertEqual(command, [
@@ -106,9 +123,18 @@ class TiniImageTest(unittest.TestCase):
             ])
             shutil.copytree(self.base, directory, dirs_exist_ok=True)
 
+        def get_status(command):
+            tool, group, action, ref, path = command
+            self.assertEqual((tool, group, action, path), ("regctl", "image", "get-file", "/var/lib/dpkg/status"))
+            self.assertTrue(ref.startswith(f"ocidir://{directory.resolve()}@sha256:"))
+            manifest = json.loads((self.blobs / ref.split("@sha256:")[1]).read_bytes())
+            config = json.loads(self.read(self.base, manifest["config"]))
+            return f"Package: base-files\nArchitecture: {config['architecture']}\nStatus: install ok installed\n\n".encode()
+
         with patch.object(tini.subprocess, "run", side_effect=copy_from_registry), \
+                patch.object(tini.subprocess, "check_output", side_effect=get_status), \
                 patch.object(tini, "download_package", side_effect=package):
-            return tini.build_image("test.invalid/base", upstream_digest, directory)
+            return tini.build_image("test.invalid/base", upstream_digest, directory, slim=slim)
 
     @staticmethod
     def read(layout, descriptor):
@@ -174,6 +200,60 @@ class TiniImageTest(unittest.TestCase):
                 manifest = json.loads(self.read(out, descriptor))
                 config = json.loads(self.read(out, manifest["config"]))["config"]
                 self.assertEqual(config, {**runtime, "Entrypoint": ["/usr/bin/tini", "--"]})
+
+    def test_slim_keeps_bash_and_installs_the_whole_owned_package_on_six_platforms(self):
+        runtime = {"Entrypoint": [], "Cmd": ["bash"], "Env": ["PATH=/usr/bin"]}
+        platforms = PLATFORMS + [("386", "", "i386"), ("arm", "v5", "armel")]
+        upstream = self.write_index(platforms, runtime, attestation=True)
+        out = self.root / "slim"
+        _, key = self.build(out, upstream["digest"], slim=True)
+        self.assertEqual(self.build(self.root / "again", upstream["digest"], slim=True)[1], key)
+        root, = json.loads((out / "index.json").read_bytes())["manifests"]
+        self.assertEqual(root["annotations"]["org.opencontainers.image.ref.name"], "13-slim")
+        manifests = json.loads(self.read(out, root))["manifests"]
+        original = json.loads(self.read(self.base, upstream))["manifests"]
+        self.assertEqual(len(manifests), len(PLATFORMS))
+        for descriptor, base_descriptor, (cpu, variant, arch) in zip(manifests, original, PLATFORMS):
+            with self.subTest(arch=arch):
+                self.assertEqual(descriptor["annotations"], {
+                    "org.opencontainers.image.base.name": "docker.io/library/debian:13-slim",
+                    "org.opencontainers.image.base.digest": base_descriptor["digest"],
+                    "org.opencontainers.image.source": "https://github.com/nethost/debian",
+                    "org.opencontainers.image.version": "13-slim",
+                })
+                self.assertEqual(descriptor["platform"].get("variant", ""), variant)
+                self.assertEqual(descriptor["platform"]["architecture"], cpu)
+                manifest = json.loads(self.read(out, descriptor))
+                config = json.loads(self.read(out, manifest["config"]))
+                self.assertEqual(config["config"], {**runtime, "Entrypoint": ["/usr/bin/tini", "--"]})
+                with tarfile.open(fileobj=io.BytesIO(self.read(out, manifest["layers"][-1]))) as layer:
+                    files = {m.name: layer.extractfile(m).read() for m in layer}
+                    self.assertEqual(layer.getmember("usr/bin/tini").mode, 0o755)
+                ledger = "var/lib/dpkg/info/tini."
+                base, installed = files.pop("var/lib/dpkg/status").decode().strip().split("\n\n")
+                self.assertEqual(base, f"Package: base-files\nArchitecture: {cpu}\nStatus: install ok installed")
+                self.assertEqual(set(installed.splitlines()), {"Package: tini", f"Version: {tini.PACKAGE_VERSION}",
+                                                            f"Architecture: {arch}", "Status: install ok installed"})
+                owners = files.pop(ledger + "list").decode().splitlines()
+                checksums = files.pop(ledger + "md5sums").decode().splitlines()
+                self.assertEqual(files, {
+                    "usr/bin/tini": b"dynamic:" + arch.encode(), "usr/bin/tini-static": b"static:" + arch.encode(),
+                    "usr/share/doc/tini/copyright": b"license", "usr/share/doc/tini/changelog.Debian.gz": b"changelog",
+                    f"usr/share/doc/tini/changelog.Debian.{arch}.gz": b"build changelog",
+                })
+                self.assertEqual(set(owners), {"/.", "/usr", "/usr/bin", "/usr/share", "/usr/share/doc",
+                                               "/usr/share/doc/tini"} | {"/" + path for path in files})
+                self.assertEqual(set(checksums), {f"{hashlib.md5(data).hexdigest()}  {path}"
+                                                  for path, data in files.items()})
+
+        with self.assertRaisesRegex(ValueError, "unsupported or duplicate"):
+            self.build(self.root / "strict-runtime", upstream["digest"])
+
+    def test_slim_rejects_packages_requiring_scripts_and_conflicting_status(self):
+        with self.assertRaisesRegex(ValueError, "script-free"):
+            tini.tini_layer(package("amd64", {"postinst": b"exit 1"}), "amd64", b"Package: base-files\n")
+        with self.assertRaisesRegex(ValueError, "without Tini"):
+            tini.tini_layer(package("amd64"), "amd64", b"Package: tini\nStatus: install ok installed\n")
 
     def test_rejects_incomplete_platforms_and_mislabeled_packages(self):
         partial = self.write_index(PLATFORMS[:1])

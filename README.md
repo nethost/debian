@@ -6,16 +6,33 @@
 
 It can run statically linked applications and binaries that depend on the included glibc. The published base runs as root by default.
 
+**`nethost/debian:13-slim`** is the development image. It uses the Docker Official Image for Debian 13 slim and includes Bash, APT, dpkg and Tini. The default command opens Bash under Tini. Both tags use their upstream time zone defaults.
+
 ---
 
-## Features
+## Development shell
+
+```sh
+docker run --rm -it nethost/debian:13-slim
+```
+
+For a project that needs Git and a C/C++ compiler, install them in its Dockerfile.
+
+```dockerfile
+FROM nethost/debian:13-slim@sha256:35cc81ef05be70b2da0fec8d4c8a70d70bd9732bd4fd69e4040aa846082146fc
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+## Features of the production image
 
 - Omitting the shell, package manager, and debugging tools reduces the runtime attack surface.
 - **Cloud-native ready**: Suited for Kubernetes, serverless, CI/CD pipelines, and other production-grade deployments.
 
 ---
 
-## Usage Example
+## Production example
 
 This example builds the main package at the root of a Go module and runs it as UID and GID 65532 on Debian 13. Both image references pin multi-platform indexes. The runtime supports Linux on amd64, arm64/v8, arm/v7, ppc64le, s390x, and riscv64.
 
@@ -43,7 +60,7 @@ The base image sets `ENTRYPOINT ["/usr/bin/tini", "--"]`. Set an exec-form `CMD`
 
 ## Notes
 
-- This image **does not** include shell (`sh`/`bash`), package managers (`apt`/`yum`/`apk`), or debugging utilities.
+- The production `:13` image **does not** include shell (`sh`/`bash`), package managers (`apt`/`yum`/`apk`), or debugging utilities.
 - Copy any additional shared libraries, private CA certificates, or configuration your application needs into the final image.
 - For troubleshooting, consider using a debug sidecar container or ephemeral containers with your orchestrator.
 
@@ -59,7 +76,7 @@ The base image sets `ENTRYPOINT ["/usr/bin/tini", "--"]`. Set an exec-form `CMD`
 
 ## Publishing and verification
 
-Running `make` displays the available commands. `make process` publishes only the explicit Debian version tag `:13`. Pull it with `docker pull nethost/debian:13`. Omitting the tag asks Docker for `:latest`, which this project does not publish.
+Running `make` displays the available commands. The default release target is `:13`. Use `VERSIONS=13-slim` to publish or verify the development image independently. Pull either tag explicitly.
 
 Use GNU Make and Python 3.8 or later. Install the pinned SBOM validation dependency in a virtual environment before running the commands below. The schema files are included in this repository, so the regression tests run offline after installation.
 
@@ -79,17 +96,19 @@ The default signing key path is `~/.config/cosign/nethost-debian/debian-13.key`.
 make test                  # Run the offline regression tests
 make process VERSIONS=13   # Publish the :13 tag
 make verify VERSIONS=13    # Verify :13 in every configured registry
+make process VERSIONS=13-slim
+make verify VERSIONS=13-slim
 ```
 
 To publish or verify a specific release, pass `EXPECTED_DIGEST=sha256:<64 lowercase hex digits>` to `make process` or `make verify`. Use the multi-platform index digest for a single Debian version.
 
-The publisher verifies the upstream Distroless signature, checks each target architecture’s Debian package against its pinned SHA-256, and adds one layer containing Tini, its Debian copyright file and package status. Each build uses the six architecture-specific package hashes in `scripts/tini_image.py`. On a package update, check the hashes against the corresponding Packages indexes covered by Debian’s signed Release file.
+For `:13`, the publisher verifies the upstream Distroless signature and adds one layer containing static Tini, its Debian copyright file and package status. For `:13-slim`, the publisher starts from the Docker Official Image index pinned in `scripts/images.py` and includes Debian’s Tini package in the dpkg database. To update the slim pin, compare it with the Docker Official Images metadata. Both variants select the same six Linux architectures and verify each downloaded Tini package against its pinned SHA-256. Each build uses the six architecture-specific package hashes in `scripts/tini_image.py`. On a package update, check the hashes against the corresponding Packages indexes covered by Debian’s signed Release file. [Docker Official Images metadata](https://github.com/docker-library/repo-info/blob/ff8caa7efa314cc7052d813cee786eed9c623fa2/repos/debian/remote/trixie-slim.md)
 
-The publisher exports each finished platform manifest by digest and scans it locally with Syft. Both SBOM formats must identify the Debian Tini package at the pinned version and the platform’s package architecture. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
+The publisher exports each finished platform manifest by digest and scans it locally with Syft. Both SBOM formats must identify the Debian Tini package at the pinned version and the platform’s package architecture. Development SBOMs must also list Bash, APT and dpkg. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
 
-Before writing to any registry, the publisher retains the built OCI layout under `RELEASE_STATE_DIR/images/<release digest hex>/` and records the verified upstream digest, derived index digest, source repository, and destination repositories in `RELEASE_STATE_DIR/debian-13.json`. The directory defaults to `$XDG_STATE_HOME/nethost/debian`, or `~/.local/state/nethost/debian` when `XDG_STATE_HOME` is unset. Run releases from a single publishing host, or use the same publishing identity and state directory on all hosts. A shared filesystem must support cross-host `flock` and atomic rename. The per-version lock file (`debian-13.lock`) serializes releases.
+Before writing to any registry, the publisher retains the built OCI layout under `RELEASE_STATE_DIR/images/<release digest hex>/` and records the verified upstream digest, derived index digest, source repository, and destination repositories in `RELEASE_STATE_DIR/debian-<tag>.json`. The directory defaults to `$XDG_STATE_HOME/nethost/debian`, or `~/.local/state/nethost/debian` when `XDG_STATE_HOME` is unset. Run releases from a single publishing host, or use the same publishing identity and state directory on all hosts. A shared filesystem must support cross-host `flock` and atomic rename. The per-tag lock file (`debian-<tag>.lock`) serializes releases of that tag.
 
-If publishing stops partway, rerun `make process` with the same source and destinations. It resumes the pending digest even if the upstream tag has moved. A different requested digest or repository set stops the retry. On success the record is marked as published. A pending release reuses its saved OCI layout. If that layout is missing, the publisher rebuilds from the recorded upstream and checks the result against the pending digest. A fresh release builds from the current signed upstream. `EXPECTED_DIGEST` pins the derived index. Complete a pending mirror-only release with the previous publisher before upgrading.
+If publishing stops partway, rerun `make process` with the same source and destinations. It resumes the pending digest even if the upstream tag has moved. A different requested digest or repository set stops the retry. On success the record is marked as published. A pending release reuses its saved OCI layout. If that layout is missing, the publisher rebuilds from the recorded upstream and checks the result against the pending digest. A fresh production build resolves the current signed Distroless upstream. A fresh development build uses the reviewed Debian slim index pin. `EXPECTED_DIGEST` pins the derived index. Complete a pending mirror-only release with the previous publisher before upgrading.
 
 The Shanghai registry (`registry.cn-shanghai.aliyuncs.com`) rejects the empty OCI config used by Cosign 3 bundles. The publisher stores its index signature under `sha256-<index hex>.sig` and each platform's SBOM attestations under `sha256-<platform hex>.att`, using Docker media types. Keep these tags when removing old Debian versions. On registries that use `sha256-<hex>` tags to locate OCI referrers, keep those references for the current index and platforms as well.
 

@@ -21,7 +21,7 @@ all: help
 help:
 	@echo "make test      Run offline regression tests"
 	@echo "make verify    Verify release tags, signatures and SBOMs"
-	@echo "make process   Publish Debian 13 or resume a pending release"
+	@echo "make process   Publish :13 (or VERSIONS=13-slim) or resume the selected release"
 
 process verify:
 	@$(PYTHON) -B scripts/images.py $@

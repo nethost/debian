@@ -96,6 +96,13 @@ def validate_tini(kind, document, platform=None):
     raise ValueError(f"{kind} lacks Debian 13 tini {PACKAGE_VERSION} for {platform or 'a supported platform'}")
 
 
+def validate_slim_tools(kind, document):
+    packages = document[REPORT_FORMATS[kind][3]]
+    missing = {"apt", "bash", "dpkg"}.difference(package["name"] for package in packages)
+    if missing:
+        raise ValueError(f"{kind} lacks development packages: {', '.join(sorted(missing))}")
+
+
 def _check_envelope(envelope, kind, digest):
     if (
         not isinstance(envelope, dict)
@@ -134,7 +141,7 @@ def _same_json(left, right):
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None):
+def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None, slim=False):
     repository, separator, digest = image.rpartition("@sha256:")
     if not repository or not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError(f"expected a platform image by sha256 digest: {image}")
@@ -162,6 +169,8 @@ def verify_attestations(image, key, expected_reports=None, *, require_tini=False
                 predicate = _check_envelope(envelope, kind, digest)
                 if require_tini:
                     validate_tini(kind, predicate, platform)
+                if slim:
+                    validate_slim_tools(kind, predicate)
                 if expected_reports is not None and not _same_json(predicate, expected):
                     raise ValueError("signed predicate differs from this run's report")
             except ValueError as exc:

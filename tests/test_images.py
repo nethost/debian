@@ -10,10 +10,16 @@ import tempfile
 import time
 import unittest
 
-from fake_cli import INDEX, NEXT_INDEX, NEXT_UPSTREAM, PLATFORMS, SOURCE, UPSTREAM, predicate_path, save_manifest, seed_release, tag_path
+from fake_cli import (
+    INDEX, NEXT_INDEX, NEXT_UPSTREAM, PLATFORMS, SOURCE, UPSTREAM, digest,
+    predicate_path, save_manifest, seed_release, tag_path,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from images import SLIM_REPOSITORY, SLIM_UPSTREAM
+
 MIRRORS = ["one.invalid/nethost/debian", "two.invalid/nethost/debian"]
 
 
@@ -295,6 +301,33 @@ class ImageWorkflowTest(unittest.TestCase):
         ):
             with self.subTest(kind=kind, defect=defect):
                 self.finish(self.start("verify", FAKE_BAD_PAYLOAD=f"{kind}:{defect}"), success=False)
+
+    def test_slim_uses_pinned_debian_and_independent_retry_and_tags(self):
+        slim_index = digest("debian-slim tini " + SLIM_UPSTREAM)
+        save_manifest(self.registry, SLIM_REPOSITORY, SLIM_UPSTREAM)
+        self.finish(self.start("process"), success=True)
+        runtime_state = self.state / "debian-13.json"
+        before = runtime_state.read_bytes()
+        trace = self.sandbox / "slim"
+        trace.mkdir()
+        self.finish(self.start("process", versions="13-slim", trace=trace, FAKE_FAILURE="promote"), success=False)
+        record = json.loads((self.state / "debian-13-slim.json").read_bytes())
+        self.assertEqual((record["status"], record["source"], record["upstream_digest"], record["digest"]),
+                         ("pending", SLIM_REPOSITORY, SLIM_UPSTREAM, slim_index))
+        self.finish(self.start("process", versions="13-slim", expected=slim_index,
+                               trace=trace, FORBID_FIXTURE_BUILD="1"), success=True)
+        self.finish(self.start("verify", versions="13-slim", expected=slim_index, trace=trace), success=True)
+        self.assertEqual(tag_path(self.registry, MIRRORS[0] + ":13").read_text(), INDEX)
+        self.assertEqual(tag_path(self.registry, MIRRORS[0] + ":13-slim").read_text(), slim_index)
+        self.assertEqual(runtime_state.read_bytes(), before)
+        calls = [c["args"] for c in self.calls(trace)]
+        self.assertIn(["image", "digest", SLIM_REPOSITORY + "@" + SLIM_UPSTREAM], calls)
+        self.assertFalse(any("--certificate-identity" in call or ":latest" in call[-1] for call in calls))
+        tags = {a[-1] for a in calls if a[:2] == ["image", "copy"] and "@" not in a[-1]}
+        self.assertEqual(tags, {MIRRORS[0] + ":13-slim"})
+        # Even a correctly signed production image cannot pass as a development image.
+        tag_path(self.registry, MIRRORS[0] + ":13-slim").write_text(INDEX)
+        self.finish(self.start("verify", versions="13-slim", expected=INDEX), success=False)
 
     def test_bare_make_and_archived_versions_do_not_start_a_release(self):
         self.finish(self.start(None), success=True)

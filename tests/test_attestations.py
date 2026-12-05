@@ -125,6 +125,13 @@ class AttestationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "tini"):
                 verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm64")
 
+    def test_slim_package_licenses_are_recognized_by_cyclonedx(self):
+        document = deepcopy(CYCLONEDX)
+        document["components"][0]["licenses"] = [
+            {"license": {"id": license_id}} for license_id in ("SMAIL-GPL", "Artistic-dist")
+        ]
+        validate_sbom("cyclonedx", document)
+
     def test_publish_requires_current_predicates_but_verification_accepts_history(self):
         current = {"spdxjson": SPDX, "cyclonedx": CYCLONEDX}
         older = {"spdxjson": dict(SPDX, name="older"), "cyclonedx": dict(CYCLONEDX, version=2)}
