@@ -14,16 +14,17 @@ export VERSIONS SRC_PREFIX DST_REGISTRIES COSIGN_KEY VERIFY_KEY
 export RELEASE_STATE_DIR EXPECTED_DIGEST
 
 .DEFAULT_GOAL := help
-.PHONY: all help process verify test
+.PHONY: all help prepare process verify test
 
 all: help
 
 help:
 	@echo "make test      Run offline regression tests"
 	@echo "make verify    Verify release tags, signatures and SBOMs"
-	@echo "make process   Publish Debian 13 or resume a pending release"
+	@echo "make prepare   Build and record a release locally"
+	@echo "make process   Publish :13 (or VERSIONS=13-slim) or resume the selected release"
 
-process verify:
+prepare process verify:
 	@$(PYTHON) -B scripts/images.py $@
 
 test:

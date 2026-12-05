@@ -68,14 +68,18 @@ def save_manifest(registry, repo, index):
         }))
 
 
-def build_image(source, upstream_index, directory):
+def build_image(source, upstream_index, directory, *, slim=False):
     """Test double for OCI assembly, which has its own byte-level regression tests."""
     if os.environ.get("FORBID_FIXTURE_BUILD"):
         raise AssertionError("retry rebuilt the saved release")
     directory.mkdir()
     image = "ocidir://" + str(directory)
-    index = digest("tini " + upstream_index)
-    save_manifest(Path(os.environ["FAKE_REGISTRY_DIR"]), image, index)
+    index = digest(("debian-slim tini " if slim else "tini ") + upstream_index)
+    registry = Path(os.environ["FAKE_REGISTRY_DIR"])
+    save_manifest(registry, image, index)
+    if slim:
+        for child in platform_digests(index).values():
+            state_path(registry, "slim", child).touch()
     return image, index
 
 
@@ -231,6 +235,19 @@ def run():
                     fmt.split("@", 1)[0]
                 ]
                 report = sbom(kind, repo, scanned_digest, architecture)
+                if state_path(registry, "slim", scanned_digest).exists():
+                    for name in ("bash", "apt", "dpkg", "gcc", "g++", "make", "libc6-dev"):
+                        if os.environ.get("FAKE_OMIT_SLIM_TOOL") == f"{kind}:{name}":
+                            continue
+                        purl = f"pkg:deb/debian/{name}@1?arch={architecture}&distro=debian-13"
+                        if kind == "spdxjson":
+                            report["packages"].append({
+                                "SPDXID": "SPDXRef-" + name.replace("+", "x"), "name": name, "versionInfo": "1",
+                                "downloadLocation": "NOASSERTION", "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER",
+                                "referenceType": "purl", "referenceLocator": purl}],
+                            })
+                        else:
+                            report["components"].append({"name": name, "type": "library", "version": "1", "purl": purl})
                 if os.environ.get("FAKE_OMIT_TINI") == kind:
                     field = "packages" if kind == "spdxjson" else "components"
                     report[field] = [item for item in report[field] if item["name"] != "tini"]

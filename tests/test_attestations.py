@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from attestations import PREDICATE_TYPES, validate_sbom, validate_tini, verify_attestations
+from attestations import PREDICATE_TYPES, validate_sbom, validate_slim_tools, validate_tini, verify_attestations
 from tini_image import PACKAGE_VERSION
 
 
@@ -124,6 +124,48 @@ class AttestationTest(unittest.TestCase):
             verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm/v7")
             with self.assertRaisesRegex(ValueError, "tini"):
                 verify_attestations(IMAGE, "test.pub", require_tini=True, platform="linux/arm64")
+
+    def test_slim_requires_native_debian_build_tools_in_each_signed_report(self):
+        replies = {}
+        documents = {}
+        for kind, field in (("spdxjson", "packages"), ("cyclonedx", "components")):
+            document = deepcopy(SPDX if kind == "spdxjson" else CYCLONEDX)
+            for name in ("apt", "bash", "dpkg", "gcc", "make", "libc6-dev", "g++"):
+                purl = f"pkg:deb/debian/{quote(name, safe='')}@14?arch=arm64&distro=debian-13.8"
+                entry = tini_document(kind, purl, "14")[field][0]
+                entry["name"] = name
+                if kind == "spdxjson":
+                    entry["SPDXID"] = "SPDXRef-" + name.replace("+", "x")
+                document[field].append(entry)
+            validate_slim_tools(kind, document, "linux/arm64/v8")
+            with self.assertRaisesRegex(ValueError, "gcc"):
+                validate_slim_tools(kind, document, "linux/amd64")
+            documents[kind] = document
+            replies[kind] = envelope(kind, document)
+
+        def cosign(args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout=replies[args[args.index("--type") + 1]])
+
+        with patch("attestations.subprocess.run", cosign):
+            verify_attestations(IMAGE, "test.pub", platform="linux/arm64/v8", slim=True)
+            for kind, field in (("spdxjson", "packages"), ("cyclonedx", "components")):
+                damaged = deepcopy(documents[kind])
+                entry = damaged[field][-1]
+                if kind == "spdxjson":
+                    entry["externalRefs"] = []
+                else:
+                    entry["purl"] = "pkg:npm/gcc@14"
+                replies[kind] = envelope(kind, damaged)
+                with self.assertRaisesRegex(ValueError, r"g\+\+"):
+                    verify_attestations(IMAGE, "test.pub", platform="linux/arm64/v8", slim=True)
+                replies[kind] = envelope(kind, documents[kind])
+
+    def test_slim_package_licenses_are_recognized_by_cyclonedx(self):
+        document = deepcopy(CYCLONEDX)
+        document["components"][0]["licenses"] = [
+            {"license": {"id": license_id}} for license_id in ("SMAIL-GPL", "Artistic-dist")
+        ]
+        validate_sbom("cyclonedx", document)
 
     def test_publish_requires_current_predicates_but_verification_accepts_history(self):
         current = {"spdxjson": SPDX, "cyclonedx": CYCLONEDX}

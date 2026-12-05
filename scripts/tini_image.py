@@ -1,4 +1,4 @@
-"""Derive the Debian 13 OCI index by adding Debian's static Tini to each platform."""
+"""Derive the Debian 13 runtime and development images from immutable OCI indexes."""
 
 import gzip
 import hashlib
@@ -10,6 +10,7 @@ import tarfile
 from urllib.request import urlopen
 
 from release_state import digest
+from toolchain import build_toolchain_layers
 
 
 PACKAGE_VERSION = "0.19.0-3+b8"
@@ -77,25 +78,60 @@ def regular_file(archive, name):
     return archive.extractfile(member).read()
 
 
-def tini_layer(package, architecture):
+def slim_files(control, checksums, data_tar, status):
+    """Install this script-free .deb's payload and record it in the base's dpkg database."""
+    if not status.strip() or b"Package: tini" in status.splitlines():
+        raise ValueError("expected an initialized slim dpkg database without Tini")
+    files = []
+    owned = []
+    for member in data_tar:
+        if member.isdir() and member.name == ".":
+            owned.append("/.")
+            continue
+        if not member.name.startswith("./usr/") and member.name != "./usr":
+            raise ValueError(f"unexpected Tini package path: {member.name}")
+        name = member.name[2:]
+        owned.append("/" + name)
+        if member.isfile():
+            files.append((name, data_tar.extractfile(member).read(), member.mode))
+        elif not member.isdir():
+            raise ValueError(f"unsupported Tini package entry: {name}")
+    # dpkg owns the full file list (including shared directories), but the layer must
+    # leave permissions and ownership of existing base directories untouched.
+    record = control.rstrip(b"\n") + b"\nStatus: install ok installed\n"
+    files.extend([
+        ("var/lib/dpkg/status", status.rstrip(b"\n") + b"\n\n" + record + b"\n", 0o644),
+        ("var/lib/dpkg/info/tini.list", ("\n".join(owned) + "\n").encode(), 0o644),
+        ("var/lib/dpkg/info/tini.md5sums", checksums, 0o644),
+    ])
+    return files
+
+
+def tini_layer(package, architecture, status=None):
     members = deb_archives(package)
     with tarfile.open(fileobj=io.BytesIO(members["control.tar.xz"]), mode="r:xz") as control_tar:
         control = regular_file(control_tar, "control")
+        if status is not None:
+            if set(control_tar.getnames()) != {".", "./control", "./md5sums"}:
+                raise ValueError("expected a script-free Tini package with control and md5sums only")
+            checksums = regular_file(control_tar, "md5sums")
     fields = control.decode("utf-8").splitlines()
     for required in ("Package: tini", f"Version: {PACKAGE_VERSION}", f"Architecture: {architecture}"):
         if required not in fields:
             raise ValueError(f"Tini package control is missing {required!r}")
     with tarfile.open(fileobj=io.BytesIO(members["data.tar.xz"]), mode="r:xz") as data_tar:
-        executable = regular_file(data_tar, "usr/bin/tini-static")
-        copyright_text = regular_file(data_tar, "usr/share/doc/tini/copyright")
+        if status is not None:
+            files = slim_files(control, checksums, data_tar, status)
+        else:
+            files = [
+                ("usr/bin/tini", regular_file(data_tar, "usr/bin/tini-static"), 0o755),
+                ("usr/share/doc/tini/copyright", regular_file(data_tar, "usr/share/doc/tini/copyright"), 0o644),
+                ("var/lib/dpkg/status.d/tini", control.rstrip(b"\n") + b"\nStatus: install ok installed\n", 0o644),
+            ]
 
     tar_bytes = io.BytesIO()
     with tarfile.open(fileobj=tar_bytes, mode="w", format=tarfile.USTAR_FORMAT) as layer:
-        for name, content, mode in (
-            ("usr/bin/tini", executable, 0o755),
-            ("usr/share/doc/tini/copyright", copyright_text, 0o644),
-            ("var/lib/dpkg/status.d/tini", control.rstrip(b"\n") + b"\nStatus: install ok installed\n", 0o644),
-        ):
+        for name, content, mode in files:
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(content), mode
             layer.addfile(info, io.BytesIO(content))
@@ -127,7 +163,18 @@ def write_blob(blobs, data, descriptor):
     return {**rewritten, "size": len(data), "digest": "sha256:" + checksum}
 
 
-def build_image(source, upstream_index, directory):
+def extra_slim_descriptor(descriptor):
+    platform = descriptor.get("platform", {})
+    if descriptor["mediaType"] != MANIFEST:
+        return False
+    if platform == {"os": "unknown", "architecture": "unknown"}:
+        return descriptor.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
+    return platform.get("os") == "linux" and (platform.get("architecture"), platform.get("variant", "")) in {
+        ("386", ""), ("arm", "v5"),
+    }
+
+
+def build_image(source, upstream_index, directory, *, slim=False):
     """Create a complete derived OCI layout inside the caller's empty directory."""
     upstream_index = digest(upstream_index)
     directory = Path(directory).resolve()
@@ -146,6 +193,8 @@ def build_image(source, upstream_index, directory):
     children = []
     seen = set()
     for descriptor in index["manifests"]:
+        if slim and extra_slim_descriptor(descriptor):
+            continue
         platform = descriptor.get("platform", {})
         arch = ARCHITECTURES.get((platform.get("architecture"), platform.get("variant", "")))
         if (descriptor["mediaType"] != MANIFEST or platform.get("os") != "linux"
@@ -157,19 +206,46 @@ def build_image(source, upstream_index, directory):
         if (config["os"], config["architecture"]) != (platform["os"], platform["architecture"]):
             raise ValueError(f"platform does not match OCI config: {platform}")
 
-        compressed, diff_id = tini_layer(download_package(arch), arch)
+        # Read the effective status from the entire pinned base, including any whiteouts.
+        status = subprocess.check_output([
+            "regctl", "image", "get-file", f"{local}@{descriptor['digest']}", "/var/lib/dpkg/status",
+        ]) if slim else None
+        compressed, diff_id = tini_layer(download_package(arch), arch, status)
         manifest["layers"].append(write_blob(blobs, compressed, {"mediaType": OCI + "layer.v1.tar+gzip"}))
         config["rootfs"]["diff_ids"].append(diff_id)
         config["config"] = {**(config.get("config") or {}), "Entrypoint": ["/usr/bin/tini", "--"]}
         if "history" in config:
-            config["history"].append({"created_by": f"Install Debian tini {PACKAGE_VERSION} (static)"})
+            suffix = "" if slim else " (static)"
+            config["history"].append({"created_by": f"Install Debian tini {PACKAGE_VERSION}{suffix}"})
         manifest["config"] = write_blob(blobs, json_bytes(config), manifest["config"])
+        if slim:
+            descriptor = {**descriptor, "annotations": {
+                "org.opencontainers.image.base.name": "docker.io/library/debian:13-slim",
+                "org.opencontainers.image.base.digest": descriptor["digest"],
+                "org.opencontainers.image.source": "https://github.com/nethost/debian",
+                "org.opencontainers.image.version": "13-slim",
+            }}
         children.append(write_blob(blobs, json_bytes(manifest), descriptor))
 
     if seen != set(PACKAGES):
         raise ValueError(f"missing Tini platforms: {sorted(set(PACKAGES) - seen)}")
+    if slim:
+        toolchains = build_toolchain_layers(directory, children)
+        complete = []
+        for child in children:
+            layer, diff_id = toolchains[child["digest"]]
+            manifest = read_document(blobs, child)
+            config = read_document(blobs, manifest["config"])
+            manifest["layers"].append(layer)
+            config["rootfs"]["diff_ids"].append(diff_id)
+            if "history" in config:
+                config["history"].append({"created_by": "Install Debian build-essential 12.12 (GCC, G++, Make)"})
+            manifest["config"] = write_blob(blobs, json_bytes(config), manifest["config"])
+            complete.append(write_blob(blobs, json_bytes(manifest), child))
+        children = complete
     index["manifests"] = children
     derived = write_blob(blobs, json_bytes(index), {"mediaType": INDEX})
-    layout["manifests"] = [{**derived, "annotations": {"org.opencontainers.image.ref.name": "13"}}]
+    tag = "13-slim" if slim else "13"
+    layout["manifests"] = [{**derived, "annotations": {"org.opencontainers.image.ref.name": tag}}]
     (directory / "index.json").write_bytes(json_bytes(layout))
     return local, derived["digest"]

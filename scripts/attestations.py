@@ -66,34 +66,53 @@ def validate_sbom(kind, document):
             raise ValueError(f"{kind} SBOM contains an unnamed entry in {collection}")
 
 
+def debian_package(kind, package, arches):
+    if kind == "spdxjson":
+        version = package.get("versionInfo")
+        purls = [ref["referenceLocator"] for ref in package.get("externalRefs", [])
+                 if ref["referenceCategory"] == "PACKAGE-MANAGER" and ref["referenceType"] == "purl"]
+    else:
+        version = package.get("version")
+        purls = [package.get("purl", "")]
+    if not version:
+        return None
+    for purl in purls:
+        identity, _, query = purl.partition("?")
+        if "#" in purl or unquote(identity) != f"pkg:deb/debian/{package['name']}@{version}":
+            continue
+        qualifiers = parse_qs(query, keep_blank_values=True)
+        arch = qualifiers.get("arch", [])
+        distro = qualifiers.get("distro", [])
+        if (len(arch) == 1 and arch[0] in arches and len(distro) == 1
+                and re.fullmatch(r"debian-13(?:\.[0-9]+)*", distro[0])):
+            return version
+    return None
+
+
+def package_arches(platform):
+    if platform is None:
+        return DEBIAN_ARCHITECTURES.values()
+    if platform not in DEBIAN_ARCHITECTURES:
+        raise ValueError(f"unsupported Debian platform: {platform}")
+    return (DEBIAN_ARCHITECTURES[platform],)
+
+
 def validate_tini(kind, document, platform=None):
-    """Check the Debian package identity in an already schema-validated SBOM."""
-    if platform is not None and platform not in DEBIAN_ARCHITECTURES:
-        raise ValueError(f"unsupported tini platform: {platform}")
-    arches = DEBIAN_ARCHITECTURES.values() if platform is None else (DEBIAN_ARCHITECTURES[platform],)
+    arches = package_arches(platform)
+    packages = document[REPORT_FORMATS[kind][3]]
+    if not any(package["name"] == "tini" and debian_package(kind, package, arches) == PACKAGE_VERSION
+               for package in packages):
+        raise ValueError(f"{kind} lacks Debian 13 tini {PACKAGE_VERSION} for {platform or 'a supported platform'}")
+
+
+def validate_slim_tools(kind, document, platform=None):
+    missing = {"apt", "bash", "dpkg", "gcc", "g++", "make", "libc6-dev"}
+    arches = package_arches(platform)
     for package in document[REPORT_FORMATS[kind][3]]:
-        if package["name"] != "tini":
-            continue
-        if kind == "spdxjson":
-            version = package.get("versionInfo")
-            purls = [ref["referenceLocator"] for ref in package.get("externalRefs", [])
-                     if ref["referenceCategory"] == "PACKAGE-MANAGER" and ref["referenceType"] == "purl"]
-        else:
-            version = package.get("version")
-            purls = [package.get("purl", "")]
-        if version != PACKAGE_VERSION:
-            continue
-        for purl in purls:
-            identity, _, query = purl.partition("?")
-            if "#" in purl or unquote(identity) != f"pkg:deb/debian/tini@{version}":
-                continue
-            qualifiers = parse_qs(query, keep_blank_values=True)
-            arch = qualifiers.get("arch", [])
-            distro = qualifiers.get("distro", [])
-            if (len(arch) == 1 and arch[0] in arches and len(distro) == 1
-                    and re.fullmatch(r"debian-13(?:\.[0-9]+)*", distro[0])):
-                return
-    raise ValueError(f"{kind} lacks Debian 13 tini {PACKAGE_VERSION} for {platform or 'a supported platform'}")
+        if package["name"] in missing and debian_package(kind, package, arches):
+            missing.remove(package["name"])
+    if missing:
+        raise ValueError(f"{kind} lacks development packages: {', '.join(sorted(missing))}")
 
 
 def _check_envelope(envelope, kind, digest):
@@ -134,7 +153,7 @@ def _same_json(left, right):
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None):
+def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None, slim=False):
     repository, separator, digest = image.rpartition("@sha256:")
     if not repository or not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError(f"expected a platform image by sha256 digest: {image}")
@@ -162,6 +181,8 @@ def verify_attestations(image, key, expected_reports=None, *, require_tini=False
                 predicate = _check_envelope(envelope, kind, digest)
                 if require_tini:
                     validate_tini(kind, predicate, platform)
+                if slim:
+                    validate_slim_tools(kind, predicate, platform)
                 if expected_reports is not None and not _same_json(predicate, expected):
                     raise ValueError("signed predicate differs from this run's report")
             except ValueError as exc:
