@@ -17,7 +17,7 @@ It is designed for running statically compiled applications (such as Go or Rust 
 
 ## Usage Example
 
-This example uses the published Debian 12 archive tag. The release workflow now targets Debian 13.
+This example builds a static Go binary and runs it on Debian 13.
 
 ```dockerfile
 # Stage 1: Build your app
@@ -27,7 +27,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -o myapp
 
 # Stage 2: Minimal runtime
-FROM nethost/debian:12
+FROM nethost/debian:13
 COPY --from=builder /app/myapp /myapp
 CMD ["/myapp"]
 ```
