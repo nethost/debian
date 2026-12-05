@@ -1,14 +1,16 @@
 # nethost/debian
 
-## Overview
+## Choose an image
 
-**`nethost/debian:13`** adds Debian’s precompiled static Tini at `/usr/bin/tini` to Google’s Distroless `base-nossl-debian13`. The runtime includes glibc, root CA certificates, and time zone data. Tini runs as PID 1 by default and the image inherits the upstream time zone. It excludes libssl, shells, package managers, and debugging tools.
+| Tag | Upstream | Use it for |
+| --- | --- | --- |
+| `nethost/debian:13` | Google Distroless `static-debian13` | Fully statically linked programs. The image includes CA certificates and time zone data. |
+| `nethost/debian:13-base` | Google Distroless `base-nossl-debian13` | Dynamically linked programs that need glibc. Supply any other shared libraries the program needs. |
+| `nethost/debian:13-slim` | Docker Official Image `debian:13-slim` | Development, compilation and testing with GCC, G++, Make, standard headers, Bash, APT and dpkg. |
 
-It can run statically linked applications and binaries that depend on the included glibc. The published base runs as root by default.
+**Migrating an existing application:** If it uses glibc from the previous `:13`, change the final stage to `FROM nethost/debian:13-base@sha256:acaaabe145cc668d2224fc18a477b9fad4998e752d9870f5cf08c428ebeaf480`. This preserves the exact runtime and its signatures. Fully static programs can use the new `:13`. In the build stage, `readelf -lW ./myapp` shows an ELF interpreter and `readelf -dW ./myapp` lists `NEEDED` libraries when the executable requires dynamic linking.
 
-**`nethost/debian:13-slim`** is the development and build image. It starts from the Docker Official Image `debian:13-slim` and adds Tini and the Debian C/C++ toolchain. GCC, G++, Make and the standard development headers are ready to use. Bash, APT and dpkg are available for installing project dependencies and running tests. An interactive container opens Bash under Tini. Both images inherit their upstream time zone settings.
-
----
+All three images use `ENTRYPOINT ["/usr/bin/tini", "--"]` and inherit their upstream time zone. Both Distroless images run as root by default and contain a statically linked Tini. Set `USER` and an exec-form `CMD` in a downstream production image. The development image opens Bash by default. [Google Distroless image contents](https://github.com/GoogleContainerTools/distroless/blob/main/base/README.md#image-contents)
 
 ## Development shell
 
@@ -30,22 +32,15 @@ WORKDIR /src
 COPY . .
 RUN make && make test
 
-FROM nethost/debian:13@sha256:acaaabe145cc668d2224fc18a477b9fad4998e752d9870f5cf08c428ebeaf480
+FROM nethost/debian:13@sha256:01ca23af44019ebd864aa92e5fdf6663a754de564065c1a719396cefdbae7992
 COPY --from=build /src/build/myapp /usr/local/bin/myapp
 USER 65532:65532
 CMD ["/usr/local/bin/myapp"]
 ```
 
-If the project needs another package, install it as root in the build stage. For example, use `RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*`. For dynamically linked applications, include the required runtime libraries in the final image. Pin both image references by digest for reproducible application builds.
+If the project needs another package, install it as root in the build stage. For example, use `RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*`. For a dynamically linked program, use `:13-base` in the final stage. For example, a C++ application may also require `libstdc++.so.6` and `libgcc_s.so.1`. Pin both image references by digest for reproducible application builds.
 
-## Features of the production image
-
-- Omitting the shell, package manager, and debugging tools reduces the runtime attack surface.
-- **Cloud-native ready**: Suited for Kubernetes, serverless, CI/CD pipelines, and other production-grade deployments.
-
----
-
-## Production example
+## Static Go application
 
 This example builds the main package at the root of a Go module and runs it as UID and GID 65532 on Debian 13. Both image references pin multi-platform indexes. The runtime supports Linux on amd64, arm64/v8, arm/v7, ppc64le, s390x, and riscv64.
 
@@ -59,37 +54,17 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /app/myapp .
 
 # Stage 2: Minimal runtime
-FROM nethost/debian:13@sha256:acaaabe145cc668d2224fc18a477b9fad4998e752d9870f5cf08c428ebeaf480
+FROM nethost/debian:13@sha256:01ca23af44019ebd864aa92e5fdf6663a754de564065c1a719396cefdbae7992
 COPY --from=builder /app/myapp /myapp
 USER 65532:65532
 CMD ["/myapp"]
 ```
 
-The base image sets `ENTRYPOINT ["/usr/bin/tini", "--"]`. Set an exec-form `CMD` in the application image, as shown above. Tini starts that command, forwards signals to it and reaps orphaned children. Supply a command when running the base image directly. An application image that declares its own `ENTRYPOINT` overrides the inherited Tini entrypoint.
-
-- All application logs should be written to stdout/stderr for collection by your container platform.
-
----
-
-## Notes
-
-- The production `:13` image **does not** include shell (`sh`/`bash`), package managers (`apt`/`yum`/`apk`), or debugging utilities.
-- Copy any additional shared libraries, private CA certificates, or configuration your application needs into the final image.
-- For troubleshooting, consider using a debug sidecar container or ephemeral containers with your orchestrator.
-
----
-
-## Recommended Use Cases
-
-- Production deployments of statically compiled binaries (Go, Rust, C, etc.)
-- Microservices requiring minimal image size and high security
-- Environments with strict compliance and supply chain security requirements
-
----
+Tini starts the application, forwards signals and reaps orphaned children. Supply an application command when running either Distroless base directly. Both runtimes omit shells, package managers and debugging tools.
 
 ## Publishing and verification
 
-Running `make` displays the available commands. The default release target is `:13`. Use `VERSIONS=13-slim` to publish or verify the development image independently. Pull either tag explicitly.
+Running `make` displays the available commands. The default release target is `:13`. Select `VERSIONS=13-base` for the glibc runtime or `VERSIONS=13-slim` for the development image. Each tag has its own release record and lock.
 
 Use GNU Make and Python 3.8 or later. Install the pinned SBOM validation dependency in a virtual environment before running the commands below. The schema files are included in this repository, so the regression tests run offline after installation.
 
@@ -109,6 +84,8 @@ The default signing key path is `~/.config/cosign/nethost-debian/debian-13.key`.
 make test                  # Run the offline regression tests
 make process VERSIONS=13   # Publish the :13 tag
 make verify VERSIONS=13    # Verify :13 in every configured registry
+make process VERSIONS=13-base   # Publish the glibc runtime
+make verify VERSIONS=13-base
 make prepare VERSIONS=13-slim   # Build locally and record the candidate digest
 # Set DIGEST to the sha256 value printed by make prepare
 make process VERSIONS=13-slim EXPECTED_DIGEST="${DIGEST:?set the prepared digest}"
@@ -123,11 +100,11 @@ docker run --rm -i nethost/debian:13-slim sh -s < tests/smoke-slim.sh
 
 To publish or verify a specific release, pass `EXPECTED_DIGEST=sha256:<64 lowercase hex digits>` to `make process` or `make verify`. Use the multi-platform index digest for a single Debian version.
 
-For `:13`, the publisher verifies the upstream Distroless signature and adds static Tini, its Debian copyright file and its package status record. For `:13-slim`, it uses the Docker Official Image index pinned in `scripts/images.py`. It installs Tini in the package database, then installs Debian's `build-essential` package with APT on each target architecture. The build checks Debian's signed snapshot metadata against a pinned SHA-256, compiles C and C++ programs, and runs both. The finished image keeps the official base's normal APT sources for downstream installs.
+For `:13` and `:13-base`, the publisher verifies the selected Google Distroless index signature and adds static Tini, its Debian copyright file and its package status record. For `:13-slim`, it uses the Docker Official Image index pinned in `scripts/images.py`. It installs Tini in the package database, then installs Debian's `build-essential` package with APT on each target architecture. The build checks Debian's signed snapshot metadata against a pinned SHA-256, compiles C and C++ programs, and runs both. The finished image keeps the official base's normal APT sources for downstream installs.
 
-Both variants select the same six Linux architectures and verify each downloaded Tini package against its pinned SHA-256 in `scripts/tini_image.py`. When updating the development base, compare the index digest with Docker Official Images metadata. When updating packages, verify their hashes against Debian's signed release metadata. [Docker Official Images metadata](https://github.com/docker-library/repo-info/blob/ff8caa7efa314cc7052d813cee786eed9c623fa2/repos/debian/remote/trixie-slim.md)
+All three variants select the same six Linux architectures and verify each downloaded Tini package against its pinned SHA-256 in `scripts/tini_image.py`. When updating the development base, compare the index digest with Docker Official Images metadata. When updating packages, verify their hashes against Debian's signed release metadata. [Docker Official Images metadata](https://github.com/docker-library/repo-info/blob/ff8caa7efa314cc7052d813cee786eed9c623fa2/repos/debian/remote/trixie-slim.md)
 
-The publisher exports each finished platform manifest by digest and scans it locally with Syft. Both SBOM formats must identify the Debian Tini package at the pinned version and the platform’s package architecture. Development SBOMs must also identify the Debian packages for GCC, G++, Make, libc development headers, Bash, APT and dpkg for the target architecture. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
+The publisher exports each finished platform manifest by digest and scans it locally with Syft. Both SBOM formats must identify the Debian Tini package at the pinned version and the platform’s package architecture. Each Distroless SBOM must identify Debian base-files. The publisher checks that `:13-base` contains the target architecture’s Debian libc6 and that `:13` has no libc6 entry. Development SBOMs must also identify the Debian packages for GCC, G++, Make, libc development headers, Bash, APT and dpkg for the target architecture. It signs the index and attaches SPDX and CycloneDX reports to each platform digest in every destination. Before updating the version tags, it verifies the signatures and checks that the signed reports match the reports from that scan.
 
 `make prepare` performs the local build and records the candidate for inspection. Pass the recorded digest to `make process` to publish exactly that artifact. Before writing to any registry, the publisher retains the built OCI layout under `RELEASE_STATE_DIR/images/<release digest hex>/` and records the verified upstream digest, derived index digest, source repository, and destination repositories in `RELEASE_STATE_DIR/debian-<tag>.json`. The directory defaults to `$XDG_STATE_HOME/nethost/debian`, or `~/.local/state/nethost/debian` when `XDG_STATE_HOME` is unset. Run releases from a single publishing host, or use the same publishing identity and state directory on all hosts. A shared filesystem must support cross-host `flock` and atomic rename. The per-tag lock file (`debian-<tag>.lock`) serializes releases of that tag.
 

@@ -174,7 +174,7 @@ def extra_slim_descriptor(descriptor):
     }
 
 
-def build_image(source, upstream_index, directory, *, slim=False):
+def build_image(source, upstream_index, directory, *, slim=False, tag=None):
     """Create a complete derived OCI layout inside the caller's empty directory."""
     upstream_index = digest(upstream_index)
     directory = Path(directory).resolve()
@@ -245,7 +245,7 @@ def build_image(source, upstream_index, directory, *, slim=False):
         children = complete
     index["manifests"] = children
     derived = write_blob(blobs, json_bytes(index), {"mediaType": INDEX})
-    tag = "13-slim" if slim else "13"
+    tag = tag or ("13-slim" if slim else "13")
     layout["manifests"] = [{**derived, "annotations": {"org.opencontainers.image.ref.name": tag}}]
     (directory / "index.json").write_bytes(json_bytes(layout))
     return local, derived["digest"]

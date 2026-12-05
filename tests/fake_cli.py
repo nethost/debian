@@ -25,7 +25,10 @@ PREDICATE_TYPES = {
 
 
 NEXT_INDEX = digest("tini " + NEXT_UPSTREAM)
-SOURCE = "upstream.invalid/distroless/base-nossl-debian"
+SOURCE = "gcr.io/distroless/static-debian"
+BASE_SOURCE = "gcr.io/distroless/base-nossl-debian"
+BASE_UPSTREAM = digest("base-nossl image index")
+BASE_INDEX = digest("tini " + BASE_UPSTREAM)
 IMAGE_TYPE = "application/vnd.oci.image.manifest.v1+json"
 
 
@@ -68,7 +71,7 @@ def save_manifest(registry, repo, index):
         }))
 
 
-def build_image(source, upstream_index, directory, *, slim=False):
+def build_image(source, upstream_index, directory, *, slim=False, tag=None):
     """Test double for OCI assembly, which has its own byte-level regression tests."""
     if os.environ.get("FORBID_FIXTURE_BUILD"):
         raise AssertionError("retry rebuilt the saved release")
@@ -77,14 +80,16 @@ def build_image(source, upstream_index, directory, *, slim=False):
     index = digest(("debian-slim tini " if slim else "tini ") + upstream_index)
     registry = Path(os.environ["FAKE_REGISTRY_DIR"])
     save_manifest(registry, image, index)
-    if slim:
-        for child in platform_digests(index).values():
+    for child in platform_digests(index).values():
+        if source == BASE_SOURCE + "13" or slim:
+            state_path(registry, "glibc", child).touch()
+        if slim:
             state_path(registry, "slim", child).touch()
     return image, index
 
 
 def sbom(kind, repo, child, arch):
-    package = f"libc6:{arch}"
+    distro_purl = f"pkg:deb/debian/base-files@13?arch={arch}&distro=debian-13"
     purl = f"pkg:deb/debian/tini@0.19.0-3%2Bb8?arch={arch}&distro=debian-13"
     if kind == "spdxjson":
         return {
@@ -92,7 +97,9 @@ def sbom(kind, repo, child, arch):
             "name": repo, "documentNamespace": f"https://example.invalid/sbom/{child}",
             "creationInfo": {"creators": ["Tool: syft"], "created": "2026-01-01T00:00:00Z"},
             "packages": [
-                {"SPDXID": "SPDXRef-libc6", "name": package, "downloadLocation": "NOASSERTION"},
+                {"SPDXID": "SPDXRef-base-files", "name": "base-files", "versionInfo": "13",
+                 "downloadLocation": "NOASSERTION", "externalRefs": [{
+                     "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": distro_purl}]},
                 {"SPDXID": "SPDXRef-tini", "name": "tini", "versionInfo": "0.19.0-3+b8",
                  "downloadLocation": "NOASSERTION", "externalRefs": [{
                      "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": purl}]},
@@ -106,7 +113,7 @@ def sbom(kind, repo, child, arch):
         return {
             "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
             "metadata": {"component": {"type": "container", "name": repo, "version": child}},
-            "components": [{"type": "library", "name": package},
+            "components": [{"type": "library", "name": "base-files", "version": "13", "purl": distro_purl},
                            {"type": "library", "name": "tini", "version": "0.19.0-3+b8", "purl": purl}],
         }
     raise ValueError(f"unknown SBOM format: {kind}")
@@ -235,19 +242,23 @@ def run():
                     fmt.split("@", 1)[0]
                 ]
                 report = sbom(kind, repo, scanned_digest, architecture)
+                names = []
+                if state_path(registry, "glibc", scanned_digest).exists():
+                    names.append("libc6")
                 if state_path(registry, "slim", scanned_digest).exists():
-                    for name in ("bash", "apt", "dpkg", "gcc", "g++", "make", "libc6-dev"):
-                        if os.environ.get("FAKE_OMIT_SLIM_TOOL") == f"{kind}:{name}":
-                            continue
-                        purl = f"pkg:deb/debian/{name}@1?arch={architecture}&distro=debian-13"
-                        if kind == "spdxjson":
-                            report["packages"].append({
-                                "SPDXID": "SPDXRef-" + name.replace("+", "x"), "name": name, "versionInfo": "1",
-                                "downloadLocation": "NOASSERTION", "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER",
-                                "referenceType": "purl", "referenceLocator": purl}],
-                            })
-                        else:
-                            report["components"].append({"name": name, "type": "library", "version": "1", "purl": purl})
+                    names.extend(("bash", "apt", "dpkg", "gcc", "g++", "make", "libc6-dev"))
+                for name in names:
+                    if os.environ.get("FAKE_OMIT_SLIM_TOOL") == f"{kind}:{name}":
+                        continue
+                    purl = f"pkg:deb/debian/{name}@1?arch={architecture}&distro=debian-13"
+                    if kind == "spdxjson":
+                        report["packages"].append({
+                            "SPDXID": "SPDXRef-" + name.replace("+", "x"), "name": name, "versionInfo": "1",
+                            "downloadLocation": "NOASSERTION", "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER",
+                            "referenceType": "purl", "referenceLocator": purl}],
+                        })
+                    else:
+                        report["components"].append({"name": name, "type": "library", "version": "1", "purl": purl})
                 if os.environ.get("FAKE_OMIT_TINI") == kind:
                     field = "packages" if kind == "spdxjson" else "components"
                     report[field] = [item for item in report[field] if item["name"] != "tini"]

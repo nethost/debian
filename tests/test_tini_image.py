@@ -114,7 +114,7 @@ class TiniImageTest(unittest.TestCase):
         (self.base / "index.json").write_text(json.dumps({**index, "manifests": [root]}))
         return root
 
-    def build(self, directory, upstream_digest, *, slim=False):
+    def build(self, directory, upstream_digest, *, slim=False, tag=None):
         def copy_from_registry(command, check):
             self.assertTrue(check)
             self.assertEqual(command, [
@@ -148,7 +148,7 @@ class TiniImageTest(unittest.TestCase):
                 patch.object(tini.subprocess, "check_output", side_effect=get_status), \
                 patch.object(tini, "build_toolchain_layers", side_effect=build_toolchain), \
                 patch.object(tini, "download_package", side_effect=package):
-            return tini.build_image("test.invalid/base", upstream_digest, directory, slim=slim)
+            return tini.build_image("test.invalid/base", upstream_digest, directory, slim=slim, tag=tag)
 
     @staticmethod
     def read(layout, descriptor):
@@ -214,6 +214,16 @@ class TiniImageTest(unittest.TestCase):
                 manifest = json.loads(self.read(out, descriptor))
                 config = json.loads(self.read(out, manifest["config"]))["config"]
                 self.assertEqual(config, {**runtime, "Entrypoint": ["/usr/bin/tini", "--"]})
+
+    def test_retagging_legacy_runtime_as_base_preserves_all_signed_digests(self):
+        upstream = self.write_index(PLATFORMS)
+        old, base = self.root / "old", self.root / "base"
+        _, old_digest = self.build(old, upstream["digest"])
+        _, base_digest = self.build(base, upstream["digest"], tag="13-base")
+        self.assertEqual(old_digest, base_digest)
+        for layout, tag in ((old, "13"), (base, "13-base")):
+            root, = json.loads((layout / "index.json").read_bytes())["manifests"]
+            self.assertEqual(root["annotations"]["org.opencontainers.image.ref.name"], tag)
 
     def test_slim_keeps_bash_and_installs_the_whole_owned_package_on_six_platforms(self):
         runtime = {"Entrypoint": [], "Cmd": ["bash"], "Env": ["PATH=/usr/bin"]}

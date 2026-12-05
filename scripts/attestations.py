@@ -115,6 +115,23 @@ def validate_slim_tools(kind, document, platform=None):
         raise ValueError(f"{kind} lacks development packages: {', '.join(sorted(missing))}")
 
 
+def validate_runtime(kind, document, platform, runtime):
+    if runtime not in ("static", "base"):
+        raise ValueError(f"unknown Debian runtime: {runtime}")
+    packages = document[REPORT_FORMATS[kind][3]]
+    names = {package["name"] for package in packages}
+    forbidden = {"apt", "bash", "dpkg"}
+    if runtime == "static":
+        forbidden.add("libc6")
+    if names & forbidden:
+        raise ValueError(f"{kind} {runtime} runtime contains unexpected packages: {', '.join(sorted(names & forbidden))}")
+    required = {"base-files", "libc6"} if runtime == "base" else {"base-files"}
+    arches = package_arches(platform)
+    present = {p["name"] for p in packages if p["name"] in required and debian_package(kind, p, arches)}
+    if required - present:
+        raise ValueError(f"{kind} {runtime} runtime lacks Debian packages: {', '.join(sorted(required - present))}")
+
+
 def _check_envelope(envelope, kind, digest):
     if (
         not isinstance(envelope, dict)
@@ -153,7 +170,8 @@ def _same_json(left, right):
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
-def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None, slim=False):
+def verify_attestations(image, key, expected_reports=None, *, require_tini=False, platform=None, slim=False,
+                        runtime=None):
     repository, separator, digest = image.rpartition("@sha256:")
     if not repository or not separator or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError(f"expected a platform image by sha256 digest: {image}")
@@ -183,6 +201,8 @@ def verify_attestations(image, key, expected_reports=None, *, require_tini=False
                     validate_tini(kind, predicate, platform)
                 if slim:
                     validate_slim_tools(kind, predicate, platform)
+                if runtime is not None:
+                    validate_runtime(kind, predicate, platform, runtime)
                 if expected_reports is not None and not _same_json(predicate, expected):
                     raise ValueError("signed predicate differs from this run's report")
             except ValueError as exc:

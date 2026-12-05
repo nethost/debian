@@ -11,8 +11,8 @@ import time
 import unittest
 
 from fake_cli import (
-    INDEX, NEXT_INDEX, NEXT_UPSTREAM, PLATFORMS, SOURCE, UPSTREAM, digest,
-    predicate_path, save_manifest, seed_release, tag_path,
+    BASE_INDEX, BASE_SOURCE, BASE_UPSTREAM, INDEX, NEXT_INDEX, NEXT_UPSTREAM, PLATFORMS, SOURCE, UPSTREAM, digest,
+    predicate_path, save_manifest, seed_release, state_path, tag_path,
 )
 
 
@@ -55,6 +55,8 @@ class ImageWorkflowTest(unittest.TestCase):
         self.state = self.sandbox / "release-state"
         for index in (UPSTREAM, NEXT_UPSTREAM):
             save_manifest(self.registry, SOURCE + "13", index)
+        save_manifest(self.registry, BASE_SOURCE + "13", BASE_UPSTREAM)
+        tag_path(self.registry, BASE_SOURCE + "13:latest").write_text(BASE_UPSTREAM)
         self.latest = tag_path(self.registry, SOURCE + "13:latest")
         self.latest.write_text(UPSTREAM)
 
@@ -82,7 +84,7 @@ class ImageWorkflowTest(unittest.TestCase):
             key_args.append(f"EXPECTED_DIGEST={expected}")
         return subprocess.Popen(
             [
-                "make", *([target] if target else []), f"PYTHON={sys.executable}", f"SRC_PREFIX={SOURCE}",
+                "make", *([target] if target else []), f"PYTHON={sys.executable}",
                 f"RELEASE_STATE_DIR={self.state}",
                 f"DST_REGISTRIES={' '.join(mirrors)}",
                 *key_args, *make_args,
@@ -174,7 +176,7 @@ class ImageWorkflowTest(unittest.TestCase):
                     self.assertEqual(types, {"spdxjson", "cyclonedx"})
                 for kind, collection in (("spdxjson", "packages"), ("cyclonedx", "components")):
                     attached = json.loads(predicate_path(self.registry, subject, kind).read_text())
-                    self.assertIn("libc6:" + architecture, [p["name"] for p in attached[collection]])
+                    self.assertIn("base-files", [p["name"] for p in attached[collection]])
             self.assertEqual(tag_path(self.registry, mirror + ":13").read_text(), INDEX)
         writes = [c for c in calls if c["tool"] == "cosign" and c["args"][0] in ("sign", "attest")]
         self.assertEqual(sum(c["args"][0] == "sign" for c in writes), len(MIRRORS))
@@ -301,6 +303,50 @@ class ImageWorkflowTest(unittest.TestCase):
         ):
             with self.subTest(kind=kind, defect=defect):
                 self.finish(self.start("verify", FAKE_BAD_PAYLOAD=f"{kind}:{defect}"), success=False)
+
+    def test_base_and_static_have_independent_tags_and_reject_swapped_signed_images(self):
+        self.finish(self.start("process", versions="13-base", expected=BASE_INDEX), success=True)
+        base_record = self.state / "debian-13-base.json"
+        before = base_record.read_bytes()
+        self.assertEqual(json.loads(before)["source"], BASE_SOURCE + "13")
+        self.assertFalse(tag_path(self.registry, MIRRORS[0] + ":13").exists())
+        self.assertIn(BASE_SOURCE + "13@" + BASE_UPSTREAM,
+                      [args[-1] for args in self.cosign_commands() if "--certificate-identity" in args])
+        self.finish(self.start("process"), success=True)
+        self.assertEqual(base_record.read_bytes(), before)
+        self.assertEqual(json.loads((self.state / "debian-13.json").read_bytes())["source"], SOURCE + "13")
+        self.finish(self.start("verify", versions="13-base 13"), success=True)
+
+        for tag, other_index in (("13-base", INDEX), ("13", BASE_INDEX)):
+            with self.subTest(tag=tag):
+                tag_path(self.registry, MIRRORS[0] + ":" + tag).write_text(other_index)
+                self.finish(self.start("verify", versions=tag, expected=other_index), success=False)
+
+    def test_static_scan_rejects_glibc_before_writing_to_any_registry(self):
+        self.finish(self.start("prepare", expected=INDEX), success=True)
+        state_path(self.registry, "glibc", PLATFORMS["amd64"]).touch()
+        self.finish(self.start("process", expected=INDEX), success=False)
+        self.assertFalse(self.keys_used("sign", "attest"))
+        self.assertFalse(any(c["args"][:2] == ["image", "copy"] for c in self.calls()))
+
+    def test_static_does_not_resume_old_base_as_static_or_publish_a_legacy_pin(self):
+        self.finish(self.start("process", versions="13-base"), success=True)
+        old = json.loads((self.state / "debian-13-base.json").read_bytes())
+        old_tag = tag_path(self.registry, MIRRORS[0] + ":13")
+        old_tag.write_text(BASE_INDEX)
+        runtime = self.state / "debian-13.json"
+        runtime.write_text(json.dumps({**old, "status": "pending"}))
+        self.finish(self.start("process", expected=BASE_INDEX), success=False)
+        self.assertEqual(old_tag.read_text(), BASE_INDEX)
+        runtime.write_text(json.dumps(old))
+        prior_calls = self.calls()
+        self.finish(self.start("verify"), success=False)
+        self.assertEqual(self.calls(), prior_calls)
+        self.finish(self.start("process", expected=BASE_INDEX), success=False)
+        self.assertEqual(old_tag.read_text(), BASE_INDEX)
+        self.finish(self.start("process", expected=INDEX), success=True)
+        self.assertEqual(tag_path(self.registry, MIRRORS[0] + ":13-base").read_text(), BASE_INDEX)
+        self.assertEqual(tag_path(self.registry, MIRRORS[0] + ":13").read_text(), INDEX)
 
     def test_slim_uses_pinned_debian_and_independent_retry_and_tags(self):
         slim_index = digest("debian-slim tini " + SLIM_UPSTREAM)

@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 
-from attestations import validate_sbom, validate_slim_tools, validate_tini, verify_attestations
+from attestations import validate_runtime, validate_sbom, validate_slim_tools, validate_tini, verify_attestations
 from release_state import digest, read_release, recorded_digest, release_lock, state_directory, write_release
 from tini_image import build_image
 
 
-PUBLISH_TAGS = {"13", "13-slim"}
+RUNTIMES = {"13": "static", "13-base": "base"}
+PUBLISH_TAGS = set(RUNTIMES) | {"13-slim"}
 SLIM_REPOSITORY = "docker.io/library/debian"
 # Docker Official Images, debian:trixie-20261123-slim (13.8).
 SLIM_UPSTREAM = "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
@@ -69,7 +70,7 @@ def platform_manifests(image):
     return platforms
 
 
-def generate_reports(source, platforms, directory, *, slim=False):
+def generate_reports(source, platforms, directory, *, slim=False, runtime=None):
     reports = {}
     for child, platform in platforms.items():
         image = f"{source}@{child}"
@@ -93,16 +94,18 @@ def generate_reports(source, platforms, directory, *, slim=False):
             validate_tini(kind, document, platform)
             if slim:
                 validate_slim_tools(kind, document, platform)
+            if runtime is not None:
+                validate_runtime(kind, document, platform, runtime)
         reports[child] = paths
     return reports
 
 
-def verify_image(repo, index, children, key, reports=None, *, require_tini=True, slim=False):
+def verify_image(repo, index, children, key, reports=None, *, require_tini=True, slim=False, runtime=None):
     image = f"{repo}@{index}"
     subprocess.run(["cosign", "verify", "--key", key, image], check=True, stdout=subprocess.DEVNULL)
     for child, platform in children.items():
         verify_attestations(f"{repo}@{child}", key, reports[child] if reports is not None else None,
-                            require_tini=require_tini, platform=platform, slim=slim)
+                            require_tini=require_tini, platform=platform, slim=slim, runtime=runtime)
 
 
 def verify_upstream(original):
@@ -120,7 +123,8 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
     original = f"{source}@{index}"
     platforms = platform_manifests(original)
     with tempfile.TemporaryDirectory(prefix="debian-sbom-") as directory:
-        reports = generate_reports(source, platforms, Path(directory), slim=version == "13-slim")
+        reports = generate_reports(source, platforms, Path(directory), slim=version == "13-slim",
+                                   runtime=RUNTIMES.get(version))
 
         def stage(repo):
             image = f"{repo}@{index}"
@@ -142,7 +146,8 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
                         "cosign", "attest", *signing_args,
                         "--predicate", str(path), "--type", kind, f"{repo}@{child}",
                     ], check=True, env=env, pass_fds=(lock_fd,))
-            verify_image(repo, index, platforms, verify_key, reports, slim=version == "13-slim")
+            verify_image(repo, index, platforms, verify_key, reports, slim=version == "13-slim",
+                         runtime=RUNTIMES.get(version))
 
         # Each registry gets a single writer for its signature/referrers. Join every
         # staged verification before publishing a version tag in any registry.
@@ -158,9 +163,12 @@ def publish(version, destinations, source, index, signing_key, verify_key, signi
         check_digest(f"{repo}:{version}", index)
 
 
-def verify(version, destinations, key, pin, directory):
+def verify(version, destinations, key, pin, directory, source=None):
     path = directory / f"debian-{version}.json"
-    recorded = recorded_digest(path) if pin is None else None
+    record = read_release(path)
+    recorded = record["digest"] if record is not None else None
+    if source and record and record["source"] != source and (pin is None or pin == recorded):
+        raise ValueError(f"{path} records {record['source']}, expected {source} for :{version}")
     expected = pin or recorded
     if not expected:
         expected = resolve(f"{destinations[0]}:{version}")
@@ -173,7 +181,7 @@ def verify(version, destinations, key, pin, directory):
         image = f"{repo}@{expected}"
         print(f"Verifying {tag} at {expected}", flush=True)
         verify_image(repo, expected, platform_manifests(image), key, require_tini=version in PUBLISH_TAGS,
-                     slim=version == "13-slim")
+                     slim=version == "13-slim", runtime=RUNTIMES.get(version))
 
     with ThreadPoolExecutor(max_workers=min(4, len(destinations))) as workers:
         list(workers.map(check_repo, destinations))
@@ -190,11 +198,23 @@ def setting(name):
     return value
 
 
+def release_source(version):
+    if version == "13-slim":
+        return SLIM_REPOSITORY
+    static = os.environ.get("SRC_PREFIX", "gcr.io/distroless/static-debian").strip()
+    base = os.environ.get("BASE_SRC_PREFIX", "gcr.io/distroless/base-nossl-debian").strip()
+    if not static or not base or static == base:
+        raise ValueError("static and base runtimes require distinct upstream repositories")
+    return (static if version == "13" else base) + "13"
+
+
 def release(version, destinations, source, signing_key, verify_key, signing_env, expected, directory, *, prepare_only=False):
     with release_lock(directory, version) as lock_fd:
         path = directory / f"debian-{version}.json"
         record = read_release(path)
         targets = sorted(destinations)
+        if record and record["source"] != source and expected == record["digest"]:
+            raise ValueError(f"{expected} was recorded for {record['source']}, not the source of :{version}")
         pending = record is not None and record["status"] == "pending"
         if pending:
             if record["source"] != source or record["destinations"] != targets:
@@ -223,7 +243,7 @@ def release(version, destinations, source, signing_key, verify_key, signing_env,
         else:
             with tempfile.TemporaryDirectory(prefix="build-", dir=images) as temporary:
                 layout = Path(temporary) / "image"
-                _, index = build_image(source, upstream, layout, slim=slim)
+                _, index = build_image(source, upstream, layout, slim=slim, tag=version)
                 if pin is not None and index != pin:
                     raise ValueError(f"built index {index} does not match requested release {pin}")
                 destination = images / index[7:]
@@ -252,7 +272,7 @@ def main():
     versions = list(dict.fromkeys(setting("VERSIONS").split()))
     destinations = list(dict.fromkeys(setting("DST_REGISTRIES").split()))
     if action in {"prepare", "process"} and not set(versions) <= PUBLISH_TAGS:
-        raise ValueError("only 13 and 13-slim may be published")
+        raise ValueError("only 13, 13-base and 13-slim may be published")
     if not all(v in PUBLISH_TAGS or re.fullmatch(r"[1-9][0-9]*", v) for v in versions):
         raise ValueError("VERSIONS must contain explicit Debian version numbers")
     expected = os.environ.get("EXPECTED_DIGEST", "").strip() or None
@@ -267,16 +287,16 @@ def main():
     key = os.environ.get("VERIFY_KEY", "").strip() or "keys/debian-13.pub"
     directory = state_directory()
     for version in versions:
+        source = release_source(version) if version in PUBLISH_TAGS else None
         if action in {"prepare", "process"}:
             signing_env = os.environ.copy()
             if password is not None:
                 signing_env["COSIGN_PASSWORD"] = password
-            source = SLIM_REPOSITORY if version == "13-slim" else setting("SRC_PREFIX") + version
             signing_key = setting("COSIGN_KEY") if action == "process" else None
             release(version, destinations, source, signing_key, key, signing_env,
                     expected, directory, prepare_only=action == "prepare")
         else:
-            verify(version, destinations, key, expected, directory)
+            verify(version, destinations, key, expected, directory, source)
 
 
 if __name__ == "__main__":
